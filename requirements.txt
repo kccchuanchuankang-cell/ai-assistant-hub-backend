@@ -1,0 +1,16 @@
+# CrewAI MVP for Backlog Grooming（只用 CrewAI 原生 Agent/LLM/Tools，不用 LangChain）
+# 1.10.x 起 OpenAI 已内置，无 [openai] extra；可选 [litellm] 用于非原生模型，[tools] 含 crewai-tools
+# 见 https://pypi.org/project/crewai/ 的 provides_extra
+crewai>=1.10.0
+crewai[litellm]>=1.10.0
+crewai[tools]>=1.10.0
+
+# Optional: env loading
+python-dotenv>=1.0.0
+
+# Types & validation
+pydantic>=2.0.0
+
+# Web (optional)
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
