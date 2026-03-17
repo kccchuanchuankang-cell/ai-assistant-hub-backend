@@ -18,6 +18,7 @@ import queue
 import tempfile
 import threading
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +56,8 @@ from src.output.markdown import write_report_markdown
 from src.crew.grooming_group_crew import create_group_grooming_crew
 from src.crew.manager_group_crew import create_group_manager_crew
 from src.crew.single_agent_crew import create_single_agent_crew
-from src.skills import list_skills, parse_command, render_help
+from src.skills import get_skill, list_skills, parse_command, render_help
+from src.workflows import StreamWorkflowRuntime, get_workflow_handler
 from src.config import LLM_PROVIDER, OPENAI_MODEL, GLM_MODEL, GLM_BASE_URL
 
 
@@ -340,9 +342,22 @@ def _resolve_manager_skill(text: str) -> tuple[str, str]:
     return "agents", ""
 
 
-def _resolve_round_count(req: ManagerDispatchRequest, skill_id: str, args_text: str) -> int:
+def _resolve_round_count(req: ManagerDispatchRequest, skill_id: str, args_text: str, chat: dict[str, Any] | None = None) -> int:
+    skill = get_skill(skill_id)
+    max_rounds = max(1, min(9, int(skill.max_rounds))) if skill and skill.max_rounds else 5
+    default_rounds = max(1, min(max_rounds, int(skill.default_rounds))) if skill and skill.default_rounds else 1
+
+    def _clamp(value: int) -> int:
+        return max(1, min(max_rounds, int(value)))
+
     if req.num_rounds:
-        return max(1, min(5, int(req.num_rounds)))
+        return _clamp(int(req.num_rounds))
+
+    skill_config = (chat or {}).get("skillConfig") or {}
+    if isinstance(skill_config, dict):
+        config = skill_config.get(skill_id) or {}
+        if isinstance(config, dict) and config.get("defaultRounds"):
+            return _clamp(int(config["defaultRounds"]))
 
     source = " ".join(part for part in [args_text or "", req.text or ""] if part).lower()
     for token in ("rounds=", "round=", "轮次=", "讨论轮数="):
@@ -351,22 +366,21 @@ def _resolve_round_count(req: ManagerDispatchRequest, skill_id: str, args_text: 
                 tail = source.split(token, 1)[1]
                 digits = "".join(ch for ch in tail if ch.isdigit())
                 if digits:
-                    return max(1, min(5, int(digits)))
+                    return _clamp(int(digits))
             except Exception:
                 pass
 
     chinese_map = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5}
+    raw_text = req.text or ""
     for key, value in chinese_map.items():
-        if f"{key}轮" in (req.text or ""):
-            return value
+        if f"{key}轮" in raw_text:
+            return _clamp(value)
 
-    for value in range(1, 6):
+    for value in range(1, max_rounds + 1):
         if f"{value}轮" in source:
-            return value
+            return _clamp(value)
 
-    if skill_id == "grooming":
-        return 2
-    return 1
+    return default_rounds
 
 
 def _installed_skill_ids() -> set[str]:
@@ -458,6 +472,131 @@ def _format_manager_reply(manager_contact: dict[str, Any] | None, manager_id: st
 
 def _sse_frame(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _clean_artifact_line(line: str) -> str:
+    import re
+    return re.sub(r'^[-*•\d.\s]+', '', re.sub(r'^#+\s*', '', (line or '').strip())).strip()
+
+
+def _parse_skill_execution_artifact(text: str) -> dict[str, Any]:
+    normalized = (text or '').replace('\r', '').strip()
+    lines = [line.strip() for line in normalized.split('\n') if line.strip()]
+
+    def section_lines(patterns: list[str]) -> list[str]:
+        import re
+        start_index = -1
+        for idx, line in enumerate(lines):
+            if any(re.search(pattern, line, re.I) for pattern in patterns):
+                start_index = idx
+                break
+        if start_index == -1:
+            return []
+        collected: list[str] = []
+        for line in lines[start_index + 1:]:
+            if line.startswith('#'):
+                break
+            if re.search(r'^(总结|摘要|结论|决策|决定|待办|下一步|todo|actions?)[:：]?$', line, re.I):
+                break
+            collected.append(line)
+        return collected
+
+    def unique_non_empty(values: list[str]) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            cleaned = _clean_artifact_line(value)
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+        return result
+
+    summary_lines = unique_non_empty(section_lines([r'^(总结|摘要|概述|summary)[:：]?$', r'^#{1,6}\s*(总结|摘要|概述|summary)']))
+    decision_lines = unique_non_empty(
+        section_lines([r'^(决策|决定|结论|decisions?)[:：]?$', r'^#{1,6}\s*(决策|决定|结论|decisions?)'])
+        + [line.split('：', 1)[1] if '：' in line else line.split(':', 1)[1] for line in lines if line.startswith('决策') or line.startswith('决定')]
+    )
+    todo_lines = unique_non_empty(
+        section_lines([r'^(待办|下一步|todo|actions?)[:：]?$', r'^#{1,6}\s*(待办|下一步|todo|actions?)'])
+        + [line for line in lines if any(token in line.lower() for token in ['todo', 'action']) or '待办' in line or '下一步' in line]
+    )
+    summary = ' '.join(summary_lines) or _clean_artifact_line(next((line for line in lines if not line.startswith('#')), '')) or '本次执行已完成，结果见下方详情。'
+    return {'summary': summary, 'decisions': decision_lines[:5], 'todos': todo_lines[:5]}
+
+
+def _build_task_candidates(artifact: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for index, item in enumerate((artifact.get('todos') or [])[:5], start=1):
+        title = _clean_artifact_line(str(item))
+        if not title:
+            continue
+        candidates.append({
+            'id': f"task-candidate-{index}",
+            'title': title,
+            'source': 'todo',
+            'status': 'suggested',
+        })
+    return candidates
+
+
+def _persist_skill_run(
+    *,
+    chat_id: str,
+    skill_id: str,
+    skill_title: str,
+    status: str,
+    num_rounds: int | None,
+    final_message_id: str | None,
+    final_message_text: str | None,
+    artifact: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    record = {
+        'id': f"run-{uuid.uuid4().hex[:10]}",
+        'chatId': chat_id,
+        'skillId': skill_id,
+        'skillTitle': skill_title,
+        'status': status,
+        'completedAt': datetime.now().isoformat(),
+        'numRounds': num_rounds,
+        'finalMessageId': final_message_id,
+        'finalMessageText': final_message_text,
+        'artifact': artifact or _parse_skill_execution_artifact(final_message_text or ''),
+    }
+    with _db_lock:
+        crud.create_skill_run(_CONN, record)
+    return record
+
+
+def _render_skill_run_markdown(record: dict[str, Any]) -> str:
+    artifact = record.get("artifact") or {}
+    cached_markdown = artifact.get("markdown")
+    if isinstance(cached_markdown, str) and cached_markdown.strip():
+        return cached_markdown if cached_markdown.endswith("\n") else cached_markdown + "\n"
+    decisions = artifact.get("decisions") or []
+    todos = artifact.get("todos") or []
+    summary = artifact.get("summary") or ""
+    lines = [
+        f"# {record.get('skillTitle') or record.get('skillId')}",
+        "",
+        f"- Skill ID: {record.get('skillId') or ''}",
+        f"- 状态: {record.get('status') or ''}",
+        f"- 完成时间: {record.get('completedAt') or ''}",
+    ]
+    if record.get('numRounds') is not None:
+        lines.append(f"- 轮数: {record.get('numRounds')}")
+    lines.extend(["", "## Summary", "", summary or "(empty)", ""])
+    lines.extend(["## Decisions", ""])
+    if decisions:
+        lines.extend([f"- {item}" for item in decisions])
+    else:
+        lines.append("- (none)")
+    lines.extend(["", "## Todos", ""])
+    if todos:
+        lines.extend([f"- {item}" for item in todos])
+    else:
+        lines.append("- (none)")
+    lines.extend(["", "## Final Summary", "", record.get('finalMessageText') or '(empty)', ""])
+    return "\n".join(lines).strip() + "\n"
 
 
 def _default_model_settings() -> dict[str, Any]:
@@ -1054,309 +1193,6 @@ def _run_kpi_rounds_stream(
     return "Manager 缺失，无法汇总。"
 
 
-def _run_manager_job(job_id: str, req: ManagerDispatchRequest, *, assistant_message_id: str) -> None:
-    try:
-        chat = crud.get_chat(_CONN, req.chat_id)
-        if not chat:
-            raise RuntimeError(f"Chat not found: {req.chat_id}")
-
-        member_ids = chat.get("members") or []
-        ai_contacts: list[dict[str, Any]] = []
-        for cid in member_ids:
-            c = crud.get_contact(_CONN, cid)
-            if c and c.get("type") == "ai":
-                ai_contacts.append(c)
-
-        manager_id = _pick_manager_for_chat(chat, ai_contacts)
-        manager_contact = crud.get_contact(_CONN, manager_id) if manager_id else None
-
-        def _post_ai_message(sender_id: str, text: str) -> str:
-            mid = f"ai-{sender_id}-{uuid.uuid4().hex[:10]}"
-            crud.create_message(
-                _CONN,
-                req.chat_id,
-                {
-                    "id": mid,
-                    "senderId": sender_id,
-                    "text": text,
-                    "timestamp": "",
-                    "isAi": True,
-                    "status": "sent",
-                },
-            )
-            return mid
-
-        def _mock_contribution(contact: dict[str, Any], topic: str) -> str:
-            name = contact.get("name") or contact.get("id")
-            role = contact.get("role") or "AI"
-            skills = contact.get("skills") or []
-            skills_str = "、".join(skills[:4]) if isinstance(skills, list) and skills else ""
-            extra = f"\n\n我擅长：{skills_str}" if skills_str else ""
-            return f"@{name}\n\n（{role} 视角）(mock)\n\n针对「{topic}」我的建议：\n- (mock) 先明确目标与范围\n- (mock) 列出关键风险与依赖\n- (mock) 给出可执行的下一步\n{extra}".strip()
-
-        skill_id, args_text = _resolve_manager_skill(req.text)
-        access_error = _validate_skill_access(skill_id, chat)
-        if access_error:
-            reply = access_error + "\n\n" + render_help()
-            skill_id = "help"
-        elif skill_id == "help":
-            reply = render_help()
-        elif skill_id == "echo":
-            reply = args_text or "(empty)"
-        elif skill_id == "agents":
-            req_text = args_text or req.text
-            if os.getenv("AUTO_GROOMING_FAKE") == "1":
-                # Let other AI members speak in-chat (separate messages), then manager summarizes.
-                mgr_name = (manager_contact.get("name") if manager_contact else None)
-                others = [c for c in ai_contacts if (c.get("id") != manager_id)]
-
-                for c in others:
-                    _post_ai_message(c["id"], _mock_contribution(c, req_text))
-
-                plan_lines = ["1. Manager 拆解需求并分派给成员"]
-                if others:
-                    for i, c in enumerate(others, start=2):
-                        plan_lines.append(f"{i}. @{c.get('name') or c.get('id')} 给出自己的分析/方案")
-                    plan_lines.append(f"{len(others)+2}. Manager 汇总并给出结论")
-                reply = (
-                    "# 群成员协作（FAKE）\n\n"
-                    "## 计划\n" + "\n".join(plan_lines) + "\n\n"
-                    "## 输入\n" + (req_text or "(empty)") + "\n\n"
-                    "## 成员产出\n"
-                    "已在群聊中由各成员分别发言。\n\n"
-                    "## 汇总\n(mock) 这是 Manager 的汇总结论与下一步。\n"
-                )
-            else:
-                models = crud.list_models(_CONN)
-                material_context = _chat_material_context(req.chat_id)
-                # 1) Ask each non-manager AI to respond and write messages under their identity.
-                contributions: list[str] = []
-                contribution_blocks: list[str] = []
-                for c in ai_contacts:
-                    if c.get("id") == manager_id:
-                        continue
-                    try:
-                        crew = create_single_agent_crew(contact=c, models=models, stream=False, disable_tools=True)
-                        result = _kickoff_with_timeout(
-                            crew,
-                            inputs={"history": "", "user_text": f"请从你的角色视角给出建议：\n{req_text}{material_context}"},
-                            timeout_seconds=15,
-                        )
-                        if result is None:
-                            continue
-                        text = getattr(result, "raw", None) or str(result)
-                        if text and len(text.strip()) > 0:
-                            _post_ai_message(c["id"], text)
-                            contributions.append(f"- {c.get('name') or c.get('id')}: (已在群内发言)")
-                            contribution_blocks.append(f"## {c.get('name') or c.get('id')}\n{text[:800].strip()}")
-                    except Exception:
-                        continue
-
-                # 2) Manager summarizes (keep it in the original manager placeholder message).
-                if manager_contact:
-                    crew = create_single_agent_crew(contact=manager_contact, models=models, stream=False, disable_tools=True)
-                    contribution_context = ""
-                    if contribution_blocks:
-                        contribution_context = "\n\n【成员观点摘要】\n" + "\n\n".join(contribution_blocks[:4])
-                    summary_input = (
-                        "请你作为 Manager 做最终汇总。\n\n"
-                        "用户需求：\n"
-                        f"{req_text}\n\n"
-                        f"{material_context}"
-                        f"{contribution_context}\n\n"
-                        "请综合给出：计划、结论、下一步。要求简洁、结构化，不要重复原文。\n"
-                    )
-                    result = _kickoff_with_timeout(
-                        crew,
-                        inputs={"history": "", "user_text": summary_input},
-                        timeout_seconds=25,
-                    )
-                    if result is None:
-                        reply = "# Manager 汇总超时\n\n当前已收到部分成员的真实分析，请先参考群内已发出的成员观点；我会在后续继续优化汇总时延。"
-                    else:
-                        reply = getattr(result, "raw", None) or str(result)
-                else:
-                    reply = "Manager 缺失，无法汇总。"
-                if not reply or len(reply.strip()) < 30:
-                    reply = "(输出为空或过短)\n\n" + (reply or "")
-        elif skill_id == "grooming":
-            backlog = args_text or req.text
-            if os.getenv("AUTO_GROOMING_FAKE") == "1":
-                # In fake mode, also let other AI members speak so UI shows multi-identity behavior.
-                others = [c for c in ai_contacts if (c.get("id") != manager_id)]
-                for c in others:
-                    _post_ai_message(c["id"], _mock_contribution(c, backlog))
-                reply = (
-                    "# Grooming Report (FAKE)\n\n"
-                    "## Backlog\n"
-                    + backlog
-                    + "\n\n"
-                    "## Output\n"
-                    "- Stories: (mock)\n"
-                    "- Acceptance Criteria: (mock)\n"
-                    "- Risks: (mock)\n"
-                    "- Estimates: (mock)\n"
-                )
-            else:
-                # Avoid CrewAI hierarchical delegation here (tooling differs across CrewAI versions).
-                # Instead: ask each AI member for their perspective, then let manager summarize.
-                models = crud.list_models(_CONN)
-                material_context = _chat_material_context(req.chat_id)
-                contribution_blocks: list[str] = []
-
-                for c in ai_contacts:
-                    if c.get("id") == manager_id:
-                        continue
-                    try:
-                        crew = create_single_agent_crew(contact=c, models=models, stream=False, disable_tools=True)
-                        prompt = (
-                            "你将参加一次需求 Grooming，请从你的角色视角输出要点。\n\n"
-                            "请包含：用户故事建议、验收标准、边界/非目标、风险与依赖、预估/拆分建议。\n\n"
-                            "需求输入：\n"
-                            f"{backlog}\n\n"
-                            f"{material_context}\n"
-                        )
-                        result = _kickoff_with_timeout(
-                            crew,
-                            inputs={"history": "", "user_text": prompt},
-                            timeout_seconds=15,
-                        )
-                        if result is None:
-                            continue
-                        text = getattr(result, "raw", None) or str(result)
-                        if text and len(text.strip()) > 0:
-                            _post_ai_message(c["id"], text)
-                            contribution_blocks.append(f"## {c.get('name') or c.get('id')}\n{text[:800].strip()}")
-                    except Exception:
-                        continue
-
-                if manager_contact:
-                    crew = create_single_agent_crew(contact=manager_contact, models=models, stream=False, disable_tools=True)
-                    contribution_context = ""
-                    if contribution_blocks:
-                        contribution_context = "\n\n【成员观点摘要】\n" + "\n\n".join(contribution_blocks[:4])
-                    mgr_prompt = (
-                        "你是本次 Grooming 的 Manager。群成员已分别在群聊中给出意见，请你综合输出正式报告。\n\n"
-                        "要求：\n"
-                        "- 必须结构化 Markdown\n"
-                        "- 必须包含：标题与摘要、精炼总览表、逐条故事详情（价值/优先级/估点/AC/边界/风险/用户反馈）、待澄清项与风险汇总\n\n"
-                        "需求输入：\n"
-                        f"{backlog}\n\n"
-                        f"{material_context}"
-                        f"{contribution_context}\n"
-                    )
-                    result = _kickoff_with_timeout(
-                        crew,
-                        inputs={"history": "", "user_text": mgr_prompt},
-                        timeout_seconds=25,
-                    )
-                    if result is None:
-                        reply = "# Grooming 报告（部分完成）\n\n已收到部分成员的真实分析，但 Manager 汇总超时。你可以先参考群内成员消息，我会继续优化汇总时延。"
-                    else:
-                        reply = getattr(result, "raw", None) or str(result)
-                else:
-                    reply = "Manager 缺失，无法汇总。"
-
-                if not reply or len(reply.strip()) < 50:
-                    reply = "# Grooming 报告\n\n(输出不完整或为空)\n\nRaw: " + str(reply)
-        elif skill_id == "kpi_breakdown":
-            kpi_input = args_text or req.text
-            if os.getenv("AUTO_GROOMING_FAKE") == "1":
-                others = [c for c in ai_contacts if (c.get("id") != manager_id)]
-                for c in others:
-                    _post_ai_message(c["id"], _mock_contribution(c, kpi_input))
-                reply = (
-                    "# 个人 KPI 拆解（FAKE）\n\n"
-                    "## 输入\n"
-                    + kpi_input
-                    + "\n\n"
-                    "## 输出\n"
-                    "- 核心目标: (mock)\n"
-                    "- KPI 指标: (mock)\n"
-                    "- 里程碑: (mock)\n"
-                    "- 风险与保障: (mock)\n"
-                )
-            else:
-                models = crud.list_models(_CONN)
-                material_context = _chat_material_context(req.chat_id)
-                contribution_blocks: list[str] = []
-
-                for c in ai_contacts:
-                    if c.get("id") == manager_id:
-                        continue
-                    try:
-                        crew = create_single_agent_crew(contact=c, models=models, stream=False, disable_tools=True)
-                        prompt = (
-                            "你将参加一次个人 KPI 拆解会议，请从你的角色视角输出要点。\n\n"
-                            "请包含：目标定义、衡量指标、里程碑节奏、风险与依赖、支持动作。\n\n"
-                            "待拆解输入：\n"
-                            f"{kpi_input}\n\n"
-                            f"{material_context}\n"
-                        )
-                        result = _kickoff_with_timeout(
-                            crew,
-                            inputs={"history": "", "user_text": prompt},
-                            timeout_seconds=15,
-                        )
-                        if result is None:
-                            continue
-                        text = getattr(result, "raw", None) or str(result)
-                        if text and len(text.strip()) > 0:
-                            _post_ai_message(c["id"], text)
-                            contribution_blocks.append(f"## {c.get('name') or c.get('id')}\n{text[:800].strip()}")
-                    except Exception:
-                        continue
-
-                if manager_contact:
-                    crew = create_single_agent_crew(contact=manager_contact, models=models, stream=False, disable_tools=True)
-                    contribution_context = ""
-                    if contribution_blocks:
-                        contribution_context = "\n\n【成员观点摘要】\n" + "\n\n".join(contribution_blocks[:4])
-                    kpi_prompt = (
-                        "你是本次个人 KPI 拆解会议的 Manager。请结合成员观点，输出一份可执行的 KPI 拆解方案。\n\n"
-                        "要求：\n"
-                        "- 使用结构化 Markdown\n"
-                        "- 包含：目标背景、3-5 个 KPI 指标、每个指标的口径/目标值/周期、月度里程碑、风险与支持需求、复盘节奏\n"
-                        "- 语言务实，适合直接给个人和直属主管对齐\n\n"
-                        "待拆解输入：\n"
-                        f"{kpi_input}\n\n"
-                        f"{material_context}"
-                        f"{contribution_context}\n"
-                    )
-                    result = _kickoff_with_timeout(
-                        crew,
-                        inputs={"history": "", "user_text": kpi_prompt},
-                        timeout_seconds=25,
-                    )
-                    if result is None:
-                        reply = "# 个人 KPI 拆解（部分完成）\n\n已收到部分成员建议，但 Manager 汇总超时。你可以先参考群内成员消息。"
-                    else:
-                        reply = getattr(result, "raw", None) or str(result)
-                else:
-                    reply = "Manager 缺失，无法汇总。"
-        else:
-            reply = "未识别的技能：" + str(skill_id) + "\n\n" + render_help()
-
-        mgr_name = manager_contact.get("name") if manager_contact else (manager_id or "manager")
-        final_text = f"@{mgr_name}（Manager）\n\n" + reply
-
-        crud.update_message_text_status(_CONN, assistant_message_id, text=final_text, status="sent")
-        with _lock:
-            _jobs[job_id]["status"] = "completed"
-            _jobs[job_id]["report"] = final_text
-            _jobs[job_id]["skill_id"] = skill_id
-    except Exception as e:
-        try:
-            crud.update_message_text_status(_CONN, assistant_message_id, text="任务失败: " + str(e), status="error")
-        except Exception:
-            pass
-        with _lock:
-            _jobs[job_id]["status"] = "failed"
-            _jobs[job_id]["error"] = str(e)
-
-
-
-
 def _run_manager_stream(
     req: ManagerDispatchRequest,
     *,
@@ -1377,16 +1213,10 @@ def _run_manager_stream(
     manager_id = _pick_manager_for_chat(chat, ai_contacts)
     manager_contact = crud.get_contact(_CONN, manager_id) if manager_id else None
     skill_id, args_text = _resolve_manager_skill(req.text)
-    num_rounds = _resolve_round_count(req, skill_id, args_text)
+    num_rounds = _resolve_round_count(req, skill_id, args_text, chat)
     access_error = _validate_skill_access(skill_id, chat)
     if access_error:
         skill_id = "help"
-    if skill_id == "grooming":
-        emit({"type": "status", "phase": "workflow_start", "contact_id": manager_id, "message": f"Grooming 流程已启动，计划进行 {num_rounds} 轮协作讨论…"})
-    elif skill_id == "kpi_breakdown":
-        emit({"type": "status", "phase": "workflow_start", "contact_id": manager_id, "message": f"KPI 拆解流程已启动，计划进行 {num_rounds} 轮协作讨论…"})
-    elif skill_id == "agents":
-        emit({"type": "status", "phase": "workflow_start", "contact_id": manager_id, "message": "群协作流程已启动，Manager 正在组织成员分工…"})
 
     def emit_status(phase: str, message: str, *, contact_id: str | None = None) -> None:
         emit({"type": "status", "phase": phase, "contact_id": contact_id, "message": message})
@@ -1430,169 +1260,145 @@ def _run_manager_stream(
         skills = contact.get("skills") or []
         skills_str = "、".join(skills[:4]) if isinstance(skills, list) and skills else ""
         extra = f"\n\n我擅长：{skills_str}" if skills_str else ""
-        return f"@{name}\n\n（{role} 视角）(mock)\n\n针对「{topic}」我的建议：\n- (mock) 先明确目标与范围\n- (mock) 列出关键风险与依赖\n- (mock) 给出可执行的下一步\n{extra}".strip()
+        return (
+            f"@{name}\n\n（{role} 视角）(mock)\n\n"
+            f"针对「{topic}」我的建议：\n- (mock) 先明确目标与范围\n- (mock) 列出关键风险与依赖\n- (mock) 给出可执行的下一步{extra}"
+        ).strip()
 
+    material_context = _chat_material_context(req.chat_id)
+
+    def run_member_contributions(*, build_prompt, start_phase: str, skill_id: str) -> list[str]:
+        models = crud.list_models(_CONN)
+        return _stream_member_contributions(
+            contacts=ai_contacts,
+            manager_id=manager_id,
+            models=models,
+            build_prompt=build_prompt,
+            emit_status=emit_status,
+            emit_message=create_and_emit_message,
+            start_phase=start_phase,
+            skill_id=skill_id,
+            timeout_seconds=None,
+        )
+
+    def run_manager_summary(prompt: str, current_skill_id: str) -> str:
+        models = crud.list_models(_CONN)
+        return _stream_manager_summary(
+            req=req,
+            manager_contact=manager_contact,
+            manager_id=manager_id or "manager",
+            models=models,
+            prompt=prompt,
+            emit_message=create_and_emit_message,
+            skill_id=current_skill_id,
+        )
+
+    skill = get_skill(skill_id)
+    skill_title = skill.title if skill else skill_id
+
+    def persist_skill_run(*, status: str, num_rounds: int | None, final_message_id: str | None, final_message_text: str | None, artifact: dict[str, Any]) -> dict[str, Any]:
+        return _persist_skill_run(
+            chat_id=req.chat_id,
+            skill_id=skill_id,
+            skill_title=skill_title,
+            status=status,
+            num_rounds=num_rounds,
+            final_message_id=final_message_id,
+            final_message_text=final_message_text,
+            artifact=artifact,
+        )
+
+    def resolve_latest_message(sender_id: str) -> dict[str, Any] | None:
+        return crud.get_latest_message_by_sender(_CONN, req.chat_id, sender_id)
+
+    def materialize_run(run_id: str) -> dict[str, Any]:
+        record = crud.get_skill_run(_CONN, run_id)
+        if not record:
+            raise RuntimeError(f"Skill run not found: {run_id}")
+        content = _render_skill_run_markdown(record)
+        material_id = f"mat-run-{uuid.uuid4().hex[:10]}"
+        title = f"{record.get('skillTitle') or record.get('skillId')} - {record.get('completedAt') or datetime.now().isoformat()}"
+        material = {
+            "id": material_id,
+            "title": title,
+            "type": "text/markdown",
+            "path": None,
+            "content": content,
+            "source": "ai_generated",
+            "sizeBytes": len(content.encode('utf-8')),
+        }
+        saved = crud.create_material(_CONN, record["chatId"], material)
+        saved["url"] = f"/api/materials/{material_id}/download"
+        return saved
+
+    def create_tasks_from_run(run_id: str) -> dict[str, Any]:
+        record = crud.get_skill_run(_CONN, run_id)
+        if not record:
+            raise RuntimeError(f"Skill run not found: {run_id}")
+        artifact = record.get("artifact") or {}
+        candidates = artifact.get("taskCandidates") or []
+        if not isinstance(candidates, list):
+            candidates = []
+        created = crud.create_tasks(_CONN, record["chatId"], run_id, candidates)
+        return {"ok": True, "tasks": created, "count": len(created)}
+
+    runtime = StreamWorkflowRuntime(
+        req=req,
+        skill_id=skill_id,
+        skill_title=skill_title,
+        args_text=args_text,
+        num_rounds=num_rounds,
+        ai_contacts=ai_contacts,
+        manager_id=manager_id,
+        manager_contact=manager_contact,
+        material_context=material_context,
+        skill_config=((chat.get("skillConfig") or {}).get(skill_id) or {}),
+        access_error=access_error,
+        emit_status=emit_status,
+        emit_message=create_and_emit_message,
+        emit_manager_message=emit_manager_final,
+        mock_contribution=mock_contribution,
+        run_member_contributions=run_member_contributions,
+        run_manager_summary=run_manager_summary,
+        render_help=render_help,
+        build_artifact=_parse_skill_execution_artifact,
+        build_markdown=_render_skill_run_markdown,
+        build_task_candidates=_build_task_candidates,
+        persist_skill_run=persist_skill_run,
+        resolve_latest_message=resolve_latest_message,
+        materialize_run=materialize_run,
+        create_tasks_from_run=create_tasks_from_run,
+    )
+
+    workflow = get_workflow_handler(skill_id)
     if access_error:
-        reply = access_error + "\n\n" + render_help()
-    elif skill_id == "help":
-        reply = render_help()
-    elif skill_id == "echo":
-        reply = args_text or "(empty)"
-    elif skill_id == "agents":
-        req_text = args_text or req.text
-        if os.getenv("AUTO_GROOMING_FAKE") == "1":
-            others = [c for c in ai_contacts if (c.get("id") != manager_id)]
-            for c in others:
-                emit_status("member_message", f"{c.get('name') or c.get('id')} 正在发言…", contact_id=c.get("id"))
-                create_and_emit_message(c["id"], mock_contribution(c, req_text))
+        final_message = emit_manager_final(access_error + "\n\n" + render_help(), status="sent")
+        final_message_id = final_message.get("id") or assistant_message_id
+        emit({"type": "done", "status": "completed", "skill_id": skill_id, "message_id": final_message_id})
+        return skill_id, final_message_id
 
-            plan_lines = ["1. Manager 拆解需求并分派给成员"]
-            for i, c in enumerate(others, start=2):
-                plan_lines.append(f"{i}. @{c.get('name') or c.get('id')} 给出自己的分析/方案")
-            if others:
-                plan_lines.append(f"{len(others)+2}. Manager 汇总并给出结论")
-            reply = (
-                "# 群成员协作（FAKE）\n\n"
-                "## 计划\n" + "\n".join(plan_lines) + "\n\n"
-                "## 输入\n" + (req_text or "(empty)") + "\n\n"
-                "## 成员产出\n"
-                "已在群聊中由各成员分别发言。\n\n"
-                "## 汇总\n(mock) 这是 Manager 的汇总结论与下一步。\n"
-            )
-        else:
-            models = crud.list_models(_CONN)
-            material_context = _chat_material_context(req.chat_id)
-            contribution_blocks = _stream_member_contributions(
-                contacts=ai_contacts,
-                manager_id=manager_id,
-                models=models,
-                build_prompt=lambda _contact: f"请从你的角色视角给出建议：\n{req_text}{material_context}",
-                emit_status=emit_status,
-                emit_message=create_and_emit_message,
-                start_phase="member_start",
-                skill_id="agents",
-                timeout_seconds=None,
-            )
+    if workflow is None:
+        final_message = emit_manager_final("未识别的技能：" + str(skill_id) + "\n\n" + render_help(), status="sent")
+        final_message_id = final_message.get("id") or assistant_message_id
+        emit({"type": "done", "status": "completed", "skill_id": skill_id, "message_id": final_message_id})
+        return skill_id, final_message_id
 
-            if manager_contact:
-                emit_status("manager_summary_start", "Manager 正在汇总成员观点…", contact_id=manager_id)
-                contribution_context = ""
-                if contribution_blocks:
-                    contribution_context = "\n\n【成员观点摘要】\n" + "\n\n".join(contribution_blocks[:4])
-                summary_input = (
-                    "请你作为 Manager 做最终汇总。\n\n"
-                    "用户需求：\n"
-                    f"{req_text}\n\n"
-                    f"{material_context}"
-                    f"{contribution_context}\n\n"
-                    "请综合给出：计划、结论、下一步。要求简洁、结构化，不要重复原文。\n"
-                )
-                reply = _stream_manager_summary(
-                    req=req,
-                    manager_contact=manager_contact,
-                    manager_id=manager_id or "manager",
-                    models=models,
-                    prompt=summary_input,
-                    emit_message=create_and_emit_message,
-                    skill_id="agents",
-                )
-            else:
-                reply = "Manager 缺失，无法汇总。"
-    elif skill_id == "grooming":
-        backlog = args_text or req.text
-        if os.getenv("AUTO_GROOMING_FAKE") == "1":
-            others = [c for c in ai_contacts if (c.get("id") != manager_id)]
-            for round_index in range(1, num_rounds + 1):
-                emit_status("workflow_round_start", f"Grooming 第 {round_index} 轮开始（FAKE）…", contact_id=manager_id)
-                for c in others:
-                    emit_status("member_message", f"{c.get('name') or c.get('id')} 正在进行第 {round_index} 轮发言…", contact_id=c.get("id"))
-                    create_and_emit_message(c["id"], mock_contribution(c, f"第 {round_index} 轮：{backlog}"))
-                if manager_contact and round_index < num_rounds:
-                    create_and_emit_message(
-                        manager_id or "manager",
-                        f"## 第 {round_index} 轮经理小结（FAKE）\n\n- 当前已收集到成员观点\n- 下一轮将重点追问范围、风险与验收标准",
-                    )
-            reply = (
-                "# Grooming Report (FAKE)\n\n"
-                "## Backlog\n"
-                + backlog
-                + "\n\n"
-                "## Output\n"
-                "- Stories: (mock)\n"
-                "- Acceptance Criteria: (mock)\n"
-                "- Risks: (mock)\n"
-                "- Estimates: (mock)\n"
-            )
-        else:
-            models = crud.list_models(_CONN)
-            material_context = _chat_material_context(req.chat_id)
-            reply = _run_grooming_rounds_stream(
-                req=req,
-                backlog=backlog,
-                num_rounds=num_rounds,
-                ai_contacts=ai_contacts,
-                manager_id=manager_id,
-                manager_contact=manager_contact,
-                models=models,
-                material_context=material_context,
-                emit_status=emit_status,
-                emit_message=create_and_emit_message,
-            )
-    elif skill_id == "kpi_breakdown":
-        kpi_input = args_text or req.text
-        if os.getenv("AUTO_GROOMING_FAKE") == "1":
-            others = [c for c in ai_contacts if (c.get("id") != manager_id)]
-            for round_index in range(1, num_rounds + 1):
-                emit_status("workflow_round_start", f"KPI 拆解第 {round_index} 轮开始（FAKE）…", contact_id=manager_id)
-                for c in others:
-                    emit_status("member_message", f"{c.get('name') or c.get('id')} 正在进行第 {round_index} 轮 KPI 拆解…", contact_id=c.get("id"))
-                    create_and_emit_message(c["id"], mock_contribution(c, f"第 {round_index} 轮：{kpi_input}"))
-                if manager_contact and round_index < num_rounds:
-                    create_and_emit_message(
-                        manager_id or "manager",
-                        f"## 第 {round_index} 轮 KPI 经理小结（FAKE）\n\n- 当前已收集到成员观点\n- 下一轮将重点追问指标口径、目标值合理性和支持动作",
-                    )
-            reply = (
-                "# 个人 KPI 拆解（FAKE）\n\n"
-                "## 输入\n"
-                + kpi_input
-                + "\n\n"
-                "## 输出\n"
-                "- 核心目标: (mock)\n"
-                "- KPI 指标: (mock)\n"
-                "- 里程碑: (mock)\n"
-                "- 风险与保障: (mock)\n"
-            )
-        else:
-            models = crud.list_models(_CONN)
-            material_context = _chat_material_context(req.chat_id)
-            reply = _run_kpi_rounds_stream(
-                req=req,
-                kpi_input=kpi_input,
-                num_rounds=num_rounds,
-                ai_contacts=ai_contacts,
-                manager_id=manager_id,
-                manager_contact=manager_contact,
-                models=models,
-                material_context=material_context,
-                emit_status=emit_status,
-                emit_message=create_and_emit_message,
-            )
-    else:
-        reply = "未识别的技能：" + str(skill_id) + "\n\n" + render_help()
+    prepared = workflow.prepare_input(runtime) if workflow.prepare_input else None
+    if prepared:
+        emit({"type": "status", "phase": "workflow_prepared", "contact_id": manager_id, "message": f"已载入技能配置：{skill_title}"})
 
-    if skill_id not in {"grooming", "agents", "kpi_breakdown"}:
-        emit_manager_final(reply, status="sent")
-    if skill_id == "grooming":
-        emit({"type": "status", "phase": "workflow_completed", "contact_id": manager_id, "message": "Grooming 已结束，已生成最终汇总。"})
-    elif skill_id == "kpi_breakdown":
-        emit({"type": "status", "phase": "workflow_completed", "contact_id": manager_id, "message": "个人 KPI 拆解已结束，经理总结已生成。"})
-    elif skill_id == "agents":
-        emit({"type": "status", "phase": "workflow_completed", "contact_id": manager_id, "message": "群协作已结束，已生成最终汇总。"})
-    emit({"type": "done", "status": "completed", "skill_id": skill_id, "message_id": assistant_message_id})
-    return skill_id, assistant_message_id
+    start_message = workflow.start_message(runtime)
+    if start_message:
+        emit({"type": "status", "phase": "workflow_start", "contact_id": manager_id, "message": start_message})
 
+    reply = workflow.run(runtime)
+    completed_message = workflow.completed_message(runtime)
+    if completed_message:
+        emit({"type": "status", "phase": "workflow_completed", "contact_id": manager_id, "message": completed_message})
+    final_message_id = reply.final_message_id or assistant_message_id
 
+    emit({"type": "done", "status": "completed", "skill_id": skill_id, "message_id": final_message_id})
+    return skill_id, final_message_id
 def _run_agent_job(job_id: str, req: AgentRespondRequest, *, assistant_message_id: str) -> None:
     try:
         chat = crud.get_chat(_CONN, req.chat_id)
@@ -1796,6 +1602,7 @@ async def api_create_chat(req: Request) -> dict[str, Any]:
         "type": data.get("type") or "group",
         "managerId": data.get("managerId"),
         "enabledSkillIds": data.get("enabledSkillIds"),
+        "skillConfig": data.get("skillConfig"),
         "members": data.get("members") or [],
         "lastMessage": data.get("lastMessage"),
         "lastTimestamp": data.get("lastTimestamp"),
@@ -1815,6 +1622,8 @@ async def api_create_chat(req: Request) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="managerId must be an AI contact")
     if chat.get("enabledSkillIds") is not None and not isinstance(chat.get("enabledSkillIds"), list):
         raise HTTPException(status_code=400, detail="enabledSkillIds must be a list")
+    if chat.get("skillConfig") is not None and not isinstance(chat.get("skillConfig"), dict):
+        raise HTTPException(status_code=400, detail="skillConfig must be an object")
     return crud.create_chat(_CONN, chat)
 
 
@@ -1834,6 +1643,8 @@ async def api_update_chat(chat_id: str, req: Request) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="managerId must be an AI contact")
     if "enabledSkillIds" in patch and patch["enabledSkillIds"] is not None and not isinstance(patch["enabledSkillIds"], list):
         raise HTTPException(status_code=400, detail="enabledSkillIds must be a list")
+    if "skillConfig" in patch and patch["skillConfig"] is not None and not isinstance(patch["skillConfig"], dict):
+        raise HTTPException(status_code=400, detail="skillConfig must be an object")
     updated = crud.update_chat(_CONN, chat_id, patch)
     if not updated:
         raise HTTPException(status_code=404, detail="Chat not found")
@@ -2013,12 +1824,77 @@ def api_skills() -> list[dict[str, Any]]:
     return _list_skill_catalog()
 
 
+@app.get("/api/chats/{chat_id}/skill-runs")
+def api_chat_skill_runs(chat_id: str) -> list[dict[str, Any]]:
+    chat = crud.get_chat(_CONN, chat_id)
+    if not chat:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return crud.list_skill_runs(_CONN, chat_id)
+
+
+@app.get("/api/skill-runs/{run_id}/markdown")
+def api_skill_run_markdown(run_id: str):
+    record = crud.get_skill_run(_CONN, run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Skill run not found")
+    return PlainTextResponse(_render_skill_run_markdown(record), media_type="text/markdown; charset=utf-8")
+
+
+@app.post("/api/skill-runs/{run_id}/material")
+def api_skill_run_materialize(run_id: str) -> dict[str, Any]:
+    record = crud.get_skill_run(_CONN, run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Skill run not found")
+    chat = crud.get_chat(_CONN, record["chatId"])
+    if not chat:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    content = _render_skill_run_markdown(record)
+    material_id = f"mat-run-{uuid.uuid4().hex[:10]}"
+    title = f"{record.get('skillTitle') or record.get('skillId')} - {record.get('completedAt') or datetime.now().isoformat()}"
+    material = {
+        "id": material_id,
+        "title": title,
+        "type": "text/markdown",
+        "path": None,
+        "content": content,
+        "source": "ai_generated",
+        "sizeBytes": len(content.encode('utf-8')),
+    }
+    saved = crud.create_material(_CONN, record["chatId"], material)
+    saved["url"] = f"/api/materials/{material_id}/download"
+    return saved
+
+
+@app.get("/api/chats/{chat_id}/tasks")
+def api_chat_tasks(chat_id: str) -> list[dict[str, Any]]:
+    chat = crud.get_chat(_CONN, chat_id)
+    if not chat:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return crud.list_tasks(_CONN, chat_id)
+
+
+@app.post("/api/skill-runs/{run_id}/tasks")
+def api_skill_run_tasks(run_id: str) -> dict[str, Any]:
+    record = crud.get_skill_run(_CONN, run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Skill run not found")
+    chat = crud.get_chat(_CONN, record["chatId"])
+    if not chat:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    artifact = record.get("artifact") or {}
+    candidates = artifact.get("taskCandidates") or []
+    if not isinstance(candidates, list):
+        candidates = []
+    created = crud.create_tasks(_CONN, record["chatId"], run_id, candidates)
+    return {"ok": True, "tasks": created, "count": len(created)}
+
+
 @app.put("/api/skills/{skill_id}")
 async def api_update_skill(skill_id: str, req: Request) -> dict[str, Any]:
     payload = await req.json()
     installed = bool(payload.get("installed"))
-    skill_map = {s["id"]: s for s in list_skills()}
-    if skill_id not in skill_map:
+    skill = get_skill(skill_id)
+    if not skill:
         raise HTTPException(status_code=404, detail="Skill not found")
     if skill_id == "help":
         raise HTTPException(status_code=400, detail="help skill is always available")
@@ -2113,57 +1989,6 @@ def get_job(job_id: str) -> dict[str, Any]:
         if job_id not in _jobs:
             raise HTTPException(status_code=404, detail="Job not found")
         return dict(_jobs[job_id])
-
-
-@app.post("/api/manager/dispatch")
-def api_manager_dispatch(req: ManagerDispatchRequest) -> dict[str, Any]:
-    chat = crud.get_chat(_CONN, req.chat_id)
-    if not chat:
-        raise HTTPException(status_code=404, detail="Chat not found")
-
-    member_ids = chat.get("members") or []
-    ai_contacts: list[dict[str, Any]] = []
-    for cid in member_ids:
-        c = crud.get_contact(_CONN, cid)
-        if c and c.get("type") == "ai":
-            ai_contacts.append(c)
-
-    manager_id = _pick_manager_for_chat(chat, ai_contacts)
-    if not manager_id:
-        raise HTTPException(status_code=400, detail="No AI manager available in this chat")
-
-    assistant_message_id = f"ai-manager-{uuid.uuid4().hex[:10]}"
-    crud.create_message(
-        _CONN,
-        req.chat_id,
-        {
-            "id": assistant_message_id,
-            "senderId": manager_id,
-            "text": "Manager 正在处理…",
-            "timestamp": "",
-            "isAi": True,
-            "status": "sending",
-        },
-    )
-
-    job_id = str(uuid.uuid4())
-    with _lock:
-        _jobs[job_id] = {
-            "status": "running",
-            "report": None,
-            "error": None,
-            "chat_id": req.chat_id,
-            "message_id": assistant_message_id,
-        }
-
-    t = threading.Thread(
-        target=_run_manager_job,
-        args=(job_id, req),
-        kwargs={"assistant_message_id": assistant_message_id},
-        daemon=True,
-    )
-    t.start()
-    return {"job_id": job_id, "message_id": assistant_message_id, "manager_id": manager_id}
 
 
 @app.post("/api/manager/dispatch/stream")

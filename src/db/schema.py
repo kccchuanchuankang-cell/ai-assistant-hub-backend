@@ -42,6 +42,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
           type TEXT NOT NULL CHECK(type IN ('direct','group')),
           manager_id TEXT,
           enabled_skills_json TEXT,
+          skill_config_json TEXT,
           last_message TEXT,
           last_timestamp TEXT,
           avatar TEXT,
@@ -75,6 +76,21 @@ def init_schema(conn: sqlite3.Connection) -> None:
           FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS skill_runs (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT NOT NULL,
+          skill_id TEXT NOT NULL,
+          skill_title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          completed_at TEXT NOT NULL,
+          num_rounds INTEGER,
+          final_message_id TEXT,
+          final_message_text TEXT,
+          artifact_json TEXT,
+          created_at TEXT DEFAULT (datetime('now')),
+          FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS chat_materials (
           id TEXT PRIMARY KEY,
           chat_id TEXT NOT NULL,
@@ -86,6 +102,19 @@ def init_schema(conn: sqlite3.Connection) -> None:
           size_bytes INTEGER,
           created_at TEXT DEFAULT (datetime('now')),
           FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS tasks (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT NOT NULL,
+          skill_run_id TEXT,
+          title TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'skill_run',
+          status TEXT NOT NULL DEFAULT 'open',
+          created_at TEXT DEFAULT (datetime('now')),
+          UNIQUE(chat_id, skill_run_id, title),
+          FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE,
+          FOREIGN KEY (skill_run_id) REFERENCES skill_runs(id) ON DELETE SET NULL
         );
 
         CREATE TABLE IF NOT EXISTS presets (
@@ -120,4 +149,6 @@ def init_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE chats ADD COLUMN manager_id TEXT")
     if "enabled_skills_json" not in cols:
         conn.execute("ALTER TABLE chats ADD COLUMN enabled_skills_json TEXT")
+    if "skill_config_json" not in cols:
+        conn.execute("ALTER TABLE chats ADD COLUMN skill_config_json TEXT")
     conn.commit()

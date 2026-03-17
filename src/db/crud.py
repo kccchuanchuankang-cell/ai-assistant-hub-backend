@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from typing import Any
 
 
@@ -120,6 +121,7 @@ def _row_to_chat(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "type": row["type"],
         "managerId": row["manager_id"] if "manager_id" in row.keys() else None,
         "enabledSkillIds": json.loads(row["enabled_skills_json"]) if row["enabled_skills_json"] else None,
+        "skillConfig": json.loads(row["skill_config_json"]) if "skill_config_json" in row.keys() and row["skill_config_json"] else None,
         "members": _chat_members(conn, row["id"]),
         "lastMessage": row["last_message"],
         "lastTimestamp": row["last_timestamp"],
@@ -139,8 +141,8 @@ def list_chats(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 def create_chat(conn: sqlite3.Connection, chat: dict[str, Any]) -> dict[str, Any]:
     conn.execute(
         """
-        INSERT INTO chats(id,name,type,manager_id,last_message,last_timestamp,avatar,notice,my_alias,profile,description)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        INSERT INTO chats(id,name,type,manager_id,last_message,last_timestamp,avatar,notice,my_alias,profile,description,skill_config_json)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             chat["id"],
@@ -154,6 +156,7 @@ def create_chat(conn: sqlite3.Connection, chat: dict[str, Any]) -> dict[str, Any
             chat.get("myAlias"),
             chat.get("profile"),
             chat.get("description"),
+            _json_dumps_or_none(chat.get("skillConfig")),
         ),
     )
     if "enabledSkillIds" in chat:
@@ -176,6 +179,7 @@ def update_chat(conn: sqlite3.Connection, chat_id: str, patch: dict[str, Any]) -
         "type": "type",
         "managerId": "manager_id",
         "enabledSkillIds": "enabled_skills_json",
+        "skillConfig": "skill_config_json",
         "lastMessage": "last_message",
         "lastTimestamp": "last_timestamp",
         "avatar": "avatar",
@@ -189,7 +193,7 @@ def update_chat(conn: sqlite3.Connection, chat_id: str, patch: dict[str, Any]) -
     for k, col in allowed.items():
         if k in patch:
             sets.append(f"{col}=?")
-            vals.append(_json_dumps_or_none(patch[k]) if k == "enabledSkillIds" else patch[k])
+            vals.append(_json_dumps_or_none(patch[k]) if k in ("enabledSkillIds", "skillConfig") else patch[k])
     if sets:
         vals.append(chat_id)
         conn.execute(f"UPDATE chats SET {', '.join(sets)} WHERE id=?", tuple(vals))
@@ -539,3 +543,172 @@ def delete_material(conn: sqlite3.Connection, material_id: str) -> dict[str, Any
     conn.execute("DELETE FROM chat_materials WHERE id=?", (material_id,))
     conn.commit()
     return {"path": r["path"]}
+
+
+def list_skill_runs(conn: sqlite3.Connection, chat_id: str) -> list[dict[str, Any]]:
+    cur = conn.execute(
+        "SELECT * FROM skill_runs WHERE chat_id=? ORDER BY completed_at DESC, id DESC",
+        (chat_id,),
+    )
+    rows = cur.fetchall()
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        results.append(
+            {
+                "id": row["id"],
+                "chatId": row["chat_id"],
+                "skillId": row["skill_id"],
+                "skillTitle": row["skill_title"],
+                "status": row["status"],
+                "completedAt": row["completed_at"],
+                "numRounds": row["num_rounds"],
+                "finalMessageId": row["final_message_id"],
+                "finalMessageText": row["final_message_text"],
+                "artifact": json.loads(row["artifact_json"]) if row["artifact_json"] else {"summary": "", "decisions": [], "todos": []},
+            }
+        )
+    return results
+
+
+def get_skill_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    cur = conn.execute("SELECT * FROM skill_runs WHERE id=?", (run_id,))
+    row = cur.fetchone()
+    if not row:
+        return None
+    return {
+        "id": row["id"],
+        "chatId": row["chat_id"],
+        "skillId": row["skill_id"],
+        "skillTitle": row["skill_title"],
+        "status": row["status"],
+        "completedAt": row["completed_at"],
+        "numRounds": row["num_rounds"],
+        "finalMessageId": row["final_message_id"],
+        "finalMessageText": row["final_message_text"],
+        "artifact": json.loads(row["artifact_json"]) if row["artifact_json"] else {"summary": "", "decisions": [], "todos": []},
+    }
+
+
+def create_skill_run(conn: sqlite3.Connection, record: dict[str, Any]) -> dict[str, Any]:
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO skill_runs(
+          id,chat_id,skill_id,skill_title,status,completed_at,num_rounds,final_message_id,final_message_text,artifact_json
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            record["id"],
+            record["chatId"],
+            record["skillId"],
+            record["skillTitle"],
+            record["status"],
+            record["completedAt"],
+            record.get("numRounds"),
+            record.get("finalMessageId"),
+            record.get("finalMessageText"),
+            _json_dumps_or_none(record.get("artifact")),
+        ),
+    )
+    conn.commit()
+    return record
+
+
+def get_message(conn: sqlite3.Connection, message_id: str) -> dict[str, Any] | None:
+    cur = conn.execute("SELECT * FROM messages WHERE id=?", (message_id,))
+    row = cur.fetchone()
+    if not row:
+        return None
+    return {
+        "id": row["id"],
+        "chatId": row["chat_id"],
+        "senderId": row["sender_id"],
+        "text": row["text"],
+        "timestamp": row["timestamp"],
+        "isAi": bool(row["is_ai"]),
+        "image": row["image"],
+        "isSystem": bool(row["is_system"]),
+        "status": row["status"],
+    }
+
+
+def get_latest_message_by_sender(conn: sqlite3.Connection, chat_id: str, sender_id: str) -> dict[str, Any] | None:
+    cur = conn.execute(
+        "SELECT * FROM messages WHERE chat_id=? AND sender_id=? ORDER BY created_at DESC, id DESC LIMIT 1",
+        (chat_id, sender_id),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    return {
+        "id": row["id"],
+        "chatId": row["chat_id"],
+        "senderId": row["sender_id"],
+        "text": row["text"],
+        "timestamp": row["timestamp"],
+        "isAi": bool(row["is_ai"]),
+        "image": row["image"],
+        "isSystem": bool(row["is_system"]),
+        "status": row["status"],
+    }
+
+
+def list_tasks(conn: sqlite3.Connection, chat_id: str) -> list[dict[str, Any]]:
+    cur = conn.execute(
+        "SELECT * FROM tasks WHERE chat_id=? ORDER BY created_at DESC, id DESC",
+        (chat_id,),
+    )
+    rows = cur.fetchall()
+    return [
+        {
+            "id": row["id"],
+            "chatId": row["chat_id"],
+            "skillRunId": row["skill_run_id"],
+            "title": row["title"],
+            "source": row["source"],
+            "status": row["status"],
+            "createdAt": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
+def create_tasks(conn: sqlite3.Connection, chat_id: str, skill_run_id: str | None, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    created: list[dict[str, Any]] = []
+    for task in tasks:
+        title = (task.get("title") or "").strip()
+        if not title:
+            continue
+        task_id = f"task-{uuid.uuid4().hex[:10]}"
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO tasks(id,chat_id,skill_run_id,title,source,status)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (
+                task_id,
+                chat_id,
+                skill_run_id,
+                title,
+                task.get("source") or "skill_run",
+                task.get("status") or "open",
+            ),
+        )
+        cur = conn.execute(
+            "SELECT * FROM tasks WHERE chat_id=? AND skill_run_id IS ? AND title=? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (chat_id, skill_run_id, title),
+        )
+        row = cur.fetchone()
+        if row:
+            created.append(
+                {
+                    "id": row["id"],
+                    "chatId": row["chat_id"],
+                    "skillRunId": row["skill_run_id"],
+                    "title": row["title"],
+                    "source": row["source"],
+                    "status": row["status"],
+                    "createdAt": row["created_at"],
+                }
+            )
+    conn.commit()
+    return created
