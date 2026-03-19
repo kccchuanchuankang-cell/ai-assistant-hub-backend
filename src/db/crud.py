@@ -334,26 +334,65 @@ def delete_model(conn: sqlite3.Connection, model_id: str) -> bool:
     return cur.rowcount > 0
 
 
+def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "senderId": row["sender_id"],
+        "text": row["text"],
+        "timestamp": row["timestamp"],
+        "isAi": bool(row["is_ai"]),
+        "image": row["image"],
+        "isSystem": bool(row["is_system"]),
+        "status": row["status"],
+    }
+
+
 def list_messages(conn: sqlite3.Connection, chat_id: str) -> list[dict[str, Any]]:
     cur = conn.execute(
         "SELECT * FROM messages WHERE chat_id=? ORDER BY created_at ASC, id ASC",
         (chat_id,),
     )
-    msgs: list[dict[str, Any]] = []
-    for r in cur.fetchall():
-        msgs.append(
-            {
-                "id": r["id"],
-                "senderId": r["sender_id"],
-                "text": r["text"],
-                "timestamp": r["timestamp"],
-                "isAi": bool(r["is_ai"]),
-                "image": r["image"],
-                "isSystem": bool(r["is_system"]),
-                "status": r["status"],
-            }
-        )
-    return msgs
+    return [_row_to_message(r) for r in cur.fetchall()]
+
+
+def list_messages_page(
+    conn: sqlite3.Connection,
+    chat_id: str,
+    *,
+    limit: int = 30,
+    before_id: str | None = None,
+) -> dict[str, Any]:
+    page_size = max(1, min(int(limit), 200))
+
+    params: list[Any] = [chat_id]
+    where_sql = "WHERE chat_id=?"
+
+    if before_id:
+        cutoff = conn.execute(
+            "SELECT created_at, id FROM messages WHERE chat_id=? AND id=?",
+            (chat_id, before_id),
+        ).fetchone()
+        if not cutoff:
+            return {"items": [], "hasMore": False, "nextBeforeId": None}
+        where_sql += " AND (created_at < ? OR (created_at = ? AND id < ?))"
+        params.extend([cutoff["created_at"], cutoff["created_at"], cutoff["id"]])
+
+    params.append(page_size + 1)
+    cur = conn.execute(
+        f"SELECT * FROM messages {where_sql} ORDER BY created_at DESC, id DESC LIMIT ?",
+        tuple(params),
+    )
+    rows = cur.fetchall()
+    has_more = len(rows) > page_size
+    rows = rows[:page_size]
+    ordered_rows = list(reversed(rows))
+    items = [_row_to_message(r) for r in ordered_rows]
+    next_before_id = items[0]["id"] if has_more and items else None
+    return {
+        "items": items,
+        "hasMore": has_more,
+        "nextBeforeId": next_before_id,
+    }
 
 
 def create_message(conn: sqlite3.Connection, chat_id: str, msg: dict[str, Any]) -> dict[str, Any]:

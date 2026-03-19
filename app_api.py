@@ -34,7 +34,7 @@ except Exception:
     pass
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -57,7 +57,7 @@ from src.crew.grooming_group_crew import create_group_grooming_crew
 from src.crew.manager_group_crew import create_group_manager_crew
 from src.crew.single_agent_crew import create_single_agent_crew
 from src.skills import get_skill, list_skills, parse_command, render_help
-from src.workflows import StreamWorkflowRuntime, get_workflow_handler
+from src.workflows import StreamWorkflowRuntime, execute_workflow, get_workflow_handler, list_workflows
 from src.config import LLM_PROVIDER, OPENAI_MODEL, GLM_MODEL, GLM_BASE_URL
 
 
@@ -1391,7 +1391,7 @@ def _run_manager_stream(
     if start_message:
         emit({"type": "status", "phase": "workflow_start", "contact_id": manager_id, "message": start_message})
 
-    reply = workflow.run(runtime)
+    reply = execute_workflow(runtime, workflow)
     completed_message = workflow.completed_message(runtime)
     if completed_message:
         emit({"type": "status", "phase": "workflow_completed", "contact_id": manager_id, "message": completed_message})
@@ -1778,8 +1778,12 @@ def api_get_material(material_id: str) -> dict[str, Any]:
 
 # Messages
 @app.get("/api/messages/{chat_id}")
-def api_messages(chat_id: str) -> list[dict[str, Any]]:
-    return crud.list_messages(_CONN, chat_id)
+def api_messages(
+    chat_id: str,
+    limit: int = Query(default=30, ge=1, le=200),
+    before: str | None = None,
+) -> dict[str, Any]:
+    return crud.list_messages_page(_CONN, chat_id, limit=limit, before_id=before)
 
 
 @app.post("/api/messages/{chat_id}")
@@ -1822,6 +1826,10 @@ async def api_user_settings(req: Request) -> dict[str, Any]:
 @app.get("/api/skills")
 def api_skills() -> list[dict[str, Any]]:
     return _list_skill_catalog()
+
+@app.get("/api/workflows")
+def api_workflows() -> list[dict[str, Any]]:
+    return list_workflows()
 
 
 @app.get("/api/chats/{chat_id}/skill-runs")
