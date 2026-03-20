@@ -57,7 +57,8 @@ from src.crew.grooming_group_crew import create_group_grooming_crew
 from src.crew.manager_group_crew import create_group_manager_crew
 from src.crew.single_agent_crew import create_single_agent_crew
 from src.skills import get_skill, list_skills, parse_command, render_help
-from src.workflows import StreamWorkflowRuntime, execute_workflow, get_workflow_handler, list_workflows
+from src.workflows import StreamWorkflowRuntime, execute_workflow, get_executor_descriptor, get_workflow_descriptor, get_workflow_handler, list_executors, list_workflows
+from src.workflows import manager as workflow_manager
 from src.config import LLM_PROVIDER, OPENAI_MODEL, GLM_MODEL, GLM_BASE_URL
 
 
@@ -129,6 +130,15 @@ class AgentRespondRequest(BaseModel):
     target_contact_id: str = Field(..., min_length=1, description="AI contact id")
     text: str = Field(default="")
     history_limit: int = Field(default=20, ge=0, le=200)
+
+
+class TemplateCandidateRequest(BaseModel):
+    chat_id: str = Field(..., min_length=1)
+    chat_name: str = Field(..., min_length=1)
+    skill_id: str = Field(..., min_length=1)
+    skill_title: str = Field(..., min_length=1)
+    reuse_label: str = Field(..., min_length=1)
+    summary: str = Field(default="")
 
 
 
@@ -342,6 +352,23 @@ def _resolve_manager_skill(text: str) -> tuple[str, str]:
     return "agents", ""
 
 
+def _resolve_executor_id(skill_id: str, chat: dict[str, Any] | None = None) -> str | None:
+    skill = get_skill(skill_id)
+    workflow_id = skill.workflow_id if skill else None
+    workflow = get_workflow_descriptor(workflow_id) if workflow_id else None
+
+    skill_config = (chat or {}).get("skillConfig") or {}
+    if isinstance(skill_config, dict):
+        config = skill_config.get(skill_id) or {}
+        if isinstance(config, dict) and config.get("executorId"):
+            executor_id = str(config["executorId"])
+            executor = get_executor_descriptor(executor_id)
+            if executor and (not workflow or executor_id in (workflow.supported_executor_ids or ())):
+                return executor_id
+
+    return workflow.executor_id if workflow else None
+
+
 def _resolve_round_count(req: ManagerDispatchRequest, skill_id: str, args_text: str, chat: dict[str, Any] | None = None) -> int:
     skill = get_skill(skill_id)
     max_rounds = max(1, min(9, int(skill.max_rounds))) if skill and skill.max_rounds else 5
@@ -381,6 +408,49 @@ def _resolve_round_count(req: ManagerDispatchRequest, skill_id: str, args_text: 
             return _clamp(value)
 
     return default_rounds
+
+
+def _resolve_output_contract(skill_id: str, chat: dict[str, Any] | None = None) -> dict[str, str | None]:
+    skill = get_skill(skill_id)
+    skill_config = (chat or {}).get("skillConfig") or {}
+    current = skill_config.get(skill_id) or {} if isinstance(skill_config, dict) else {}
+
+    output_format_id = str(current.get("outputFormat") or skill.default_output_format or "").strip() or None
+    output_format_label: str | None = None
+    output_format_render_as: str | None = None
+
+    options = getattr(skill, "output_format_options", ()) or ()
+    for option in options:
+        if not isinstance(option, dict):
+            continue
+        if str(option.get("id") or "").strip() == (output_format_id or ""):
+            output_format_label = str(option.get("label") or "").strip() or None
+            output_format_render_as = str(option.get("renderAs") or "").strip() or None
+            break
+
+    return {
+        "outputFormatId": output_format_id,
+        "outputFormatLabel": output_format_label,
+        "outputFormatRenderAs": output_format_render_as,
+        "outputFormatSchemaName": getattr(skill, "output_format_schema_name", None),
+        "promptContract": getattr(skill, "prompt_contract", None),
+    }
+
+
+def _resolve_reasoning_mode(skill_id: str, executor: Any, chat: dict[str, Any] | None = None) -> dict[str, str | None]:
+    skill_config = (chat or {}).get("skillConfig") or {}
+    current = skill_config.get(skill_id) or {} if isinstance(skill_config, dict) else {}
+    configured = str(current.get("reasoningMode") or "").strip().lower() or None
+
+    if configured in {"plain", "react"}:
+        mode = configured
+    elif executor and getattr(executor, "mode", None) == "agentscope":
+        mode = "react"
+    else:
+        mode = "plain"
+
+    title = "ReAct" if mode == "react" else "Plain"
+    return {"reasoningMode": mode, "reasoningTitle": title}
 
 
 def _installed_skill_ids() -> set[str]:
@@ -575,6 +645,7 @@ def _render_skill_run_markdown(record: dict[str, Any]) -> str:
     decisions = artifact.get("decisions") or []
     todos = artifact.get("todos") or []
     summary = artifact.get("summary") or ""
+    control_signals = artifact.get("controlSignals") or {}
     lines = [
         f"# {record.get('skillTitle') or record.get('skillId')}",
         "",
@@ -595,6 +666,22 @@ def _render_skill_run_markdown(record: dict[str, Any]) -> str:
         lines.extend([f"- {item}" for item in todos])
     else:
         lines.append("- (none)")
+    if isinstance(control_signals, dict) and control_signals:
+        lines.extend(["", "## 协作控制信号", ""])
+        if control_signals.get("status"):
+            lines.append(f"- 当前状态: {control_signals.get('status')}")
+        if control_signals.get("focus"):
+            lines.append(f"- 当前焦点: {control_signals.get('focus')}")
+        skipped = control_signals.get("skippedRoles") or []
+        if skipped:
+            lines.append(f"- 本轮跳过角色: {'、'.join(str(item) for item in skipped)}")
+        blocked = control_signals.get("blockedRoles") or []
+        if blocked:
+            lines.append(f"- 阻塞缺口: {'、'.join(str(item) for item in blocked)}")
+        if control_signals.get("stopDecision"):
+            lines.append(f"- 收口判断: {control_signals.get('stopDecision')}")
+        if control_signals.get("reactPlan"):
+            lines.extend(["", "### 最新 Manager ReAct 计划", str(control_signals.get("reactPlan"))])
     lines.extend(["", "## Final Summary", "", record.get('finalMessageText') or '(empty)', ""])
     return "\n".join(lines).strip() + "\n"
 
@@ -873,7 +960,12 @@ def _stream_member_contributions(
             result_queue.put({"kind": "error", "contact": contact, "error": str(exc)})
 
     for contact in targets:
-        emit_status(start_phase, f"{contact.get('name') or contact.get('id')} 正在分析…", contact_id=contact.get("id"))
+        emit_status(
+            start_phase,
+            f"{contact.get('name') or contact.get('id')} 正在分析…",
+            contact_id=contact.get("id"),
+            event="member_start",
+        )
         worker = threading.Thread(target=_worker, args=(contact,), daemon=True)
         worker.start()
         workers.append(worker)
@@ -889,11 +981,11 @@ def _stream_member_contributions(
             text = event["text"]
             contribution_blocks.append(f"## {contact_name}\n{text[:800].strip()}")
         elif kind == "timeout":
-            emit_status("member_timeout", f"{contact_name} 分析超时，先跳过。", contact_id=contact_id)
+            emit_status("member_timeout", f"{contact_name} 分析超时，先跳过。", contact_id=contact_id, event="member_done")
         elif kind == "error":
-            emit_status("member_error", f"{contact_name} 执行失败：{event['error']}", contact_id=contact_id)
+            emit_status("member_error", f"{contact_name} 执行失败：{event['error']}", contact_id=contact_id, event="workflow_error")
         else:
-            emit_status("member_empty", f"{contact_name} 没有返回有效内容。", contact_id=contact_id)
+            emit_status("member_empty", f"{contact_name} 没有返回有效内容。", contact_id=contact_id, event="member_done")
         remaining -= 1
 
     for worker in workers:
@@ -931,6 +1023,71 @@ def _stream_manager_summary(
     final_text = _format_manager_reply(manager_contact, manager_id, text)
     emit_message(manager_id, final_text, status="sent", message_id=manager_message["id"])
     return final_text
+
+def _run_crewai_roundtable_summary(
+    *,
+    req: ManagerDispatchRequest,
+    skill_id: str,
+    topic: str,
+    ai_contacts: list[dict[str, Any]],
+    manager_id: str | None,
+    models: list[dict[str, Any]],
+    material_context: str,
+    skill_config: dict[str, Any],
+) -> str:
+    if not manager_id:
+        return "Manager 缺失，无法使用 CrewAI 汇总。"
+
+    topic = (topic or req.text or "").strip()
+    if material_context:
+        topic = f"{topic}\n\n{material_context}".strip()
+
+    config_lines: list[str] = []
+    for key, value in (skill_config or {}).items():
+        if key in {"defaultRounds", "executorId"} or value in (None, "", False):
+            continue
+        pretty = "是" if isinstance(value, bool) and value else str(value)
+        config_lines.append(f"- {key}: {pretty}")
+    if config_lines:
+        topic += "\n\n【技能默认参数】\n" + "\n".join(config_lines)
+
+    if skill_id == "grooming":
+        crew = create_group_grooming_crew(
+            contacts=ai_contacts,
+            manager_contact_id=manager_id,
+            models=models,
+            stream=False,
+            num_rounds=max(1, int(req.num_rounds or 1)),
+            parallel=False,
+        )
+        result = crew.kickoff(
+            inputs={
+                "platform": "群聊工作台",
+                "target_audience": "当前群成员与业务负责人",
+                "backlog_input": topic,
+            }
+        )
+        return getattr(result, "raw", None) or str(result)
+
+    request_text = topic
+    if skill_id == "kpi_breakdown":
+        request_text = (
+            "请围绕个人 KPI 拆解输出正式方案。\n\n"
+            "要求：\n"
+            "- 用中文输出\n"
+            "- 给出目标背景、KPI 设计、衡量口径、目标值、复盘周期、风险与支持动作\n"
+            "- 如果群里配置了最终输出格式，请尽量遵守\n\n"
+            f"待拆解输入：\n{topic}"
+        )
+
+    crew = create_group_manager_crew(
+        contacts=ai_contacts,
+        manager_contact_id=manager_id,
+        models=models,
+        stream=False,
+    )
+    result = crew.kickoff(inputs={"request": request_text})
+    return getattr(result, "raw", None) or str(result)
 
 
 def _run_grooming_rounds_stream(
@@ -1218,8 +1375,22 @@ def _run_manager_stream(
     if access_error:
         skill_id = "help"
 
-    def emit_status(phase: str, message: str, *, contact_id: str | None = None) -> None:
-        emit({"type": "status", "phase": phase, "contact_id": contact_id, "message": message})
+    def emit_status(phase: str, message: str, *, contact_id: str | None = None, event: str | None = None) -> None:
+        event_name = event
+        if event_name is None:
+            if "member" in phase and ("start" in phase or phase.endswith("_start")):
+                event_name = "member_start"
+            elif "member" in phase and ("done" in phase or "completed" in phase):
+                event_name = "member_done"
+            elif "manager" in phase and ("summary" in phase or "delta" in phase):
+                event_name = "manager_delta"
+            elif phase in {"workflow_completed", "workflow_done"}:
+                event_name = "workflow_done"
+            elif phase in {"workflow_error", "executor_error"}:
+                event_name = "workflow_error"
+            else:
+                event_name = "status"
+        emit({"type": "status", "phase": phase, "event": event_name, "contact_id": contact_id, "message": message})
 
     def create_and_emit_message(
         sender_id: str,
@@ -1295,6 +1466,23 @@ def _run_manager_stream(
 
     skill = get_skill(skill_id)
     skill_title = skill.title if skill else skill_id
+    output_contract = _resolve_output_contract(skill_id, chat)
+    executor_id = _resolve_executor_id(skill_id, chat)
+    executor = get_executor_descriptor(executor_id)
+    reasoning = _resolve_reasoning_mode(skill_id, executor, chat)
+    if executor:
+        emit_status(
+            "executor_selected",
+            f"当前执行器：{executor.title}（{executor.mode}）",
+            contact_id=manager_id,
+        )
+    if reasoning.get("reasoningMode"):
+        emit_status(
+            "reasoning_selected",
+            f"当前推理模式：{reasoning.get('reasoningTitle')}（{reasoning.get('reasoningMode')}）",
+            contact_id=manager_id,
+            event="status",
+        )
 
     def persist_skill_run(*, status: str, num_rounds: int | None, final_message_id: str | None, final_message_text: str | None, artifact: dict[str, Any]) -> dict[str, Any]:
         return _persist_skill_run(
@@ -1342,6 +1530,21 @@ def _run_manager_stream(
         created = crud.create_tasks(_CONN, record["chatId"], run_id, candidates)
         return {"ok": True, "tasks": created, "count": len(created)}
 
+    current_skill_config = ((chat.get("skillConfig") or {}).get(skill_id) or {})
+
+    def run_crewai_roundtable(current_skill_id: str, topic: str) -> str:
+        models = crud.list_models(_CONN)
+        return _run_crewai_roundtable_summary(
+            req=req,
+            skill_id=current_skill_id,
+            topic=topic,
+            ai_contacts=ai_contacts,
+            manager_id=manager_id,
+            models=models,
+            material_context=material_context,
+            skill_config=current_skill_config,
+        )
+
     runtime = StreamWorkflowRuntime(
         req=req,
         skill_id=skill_id,
@@ -1352,7 +1555,19 @@ def _run_manager_stream(
         manager_id=manager_id,
         manager_contact=manager_contact,
         material_context=material_context,
-        skill_config=((chat.get("skillConfig") or {}).get(skill_id) or {}),
+        team_blueprint_id=chat.get("teamBlueprintId"),
+        team_blueprint=chat.get("teamBlueprint"),
+        skill_config=current_skill_config,
+        output_format_id=output_contract["outputFormatId"],
+        output_format_label=output_contract["outputFormatLabel"],
+        output_format_render_as=output_contract["outputFormatRenderAs"],
+        output_format_schema_name=output_contract["outputFormatSchemaName"],
+        prompt_contract=output_contract["promptContract"],
+        reasoning_mode=reasoning["reasoningMode"],
+        reasoning_title=reasoning["reasoningTitle"],
+        executor_id=executor.id if executor else None,
+        executor_mode=executor.mode if executor else None,
+        executor_title=executor.title if executor else None,
         access_error=access_error,
         emit_status=emit_status,
         emit_message=create_and_emit_message,
@@ -1368,7 +1583,10 @@ def _run_manager_stream(
         resolve_latest_message=resolve_latest_message,
         materialize_run=materialize_run,
         create_tasks_from_run=create_tasks_from_run,
+        run_crewai_roundtable=run_crewai_roundtable,
     )
+    runtime.find_team_role_for_contact = lambda contact: workflow_manager._find_team_role_for_contact(runtime, contact)
+    runtime.render_missing_team_roles = lambda: workflow_manager._render_missing_team_roles(runtime)
 
     workflow = get_workflow_handler(skill_id)
     if access_error:
@@ -1601,6 +1819,8 @@ async def api_create_chat(req: Request) -> dict[str, Any]:
         "name": (data.get("name") or "").strip(),
         "type": data.get("type") or "group",
         "managerId": data.get("managerId"),
+        "teamBlueprintId": data.get("teamBlueprintId"),
+        "teamBlueprint": data.get("teamBlueprint"),
         "enabledSkillIds": data.get("enabledSkillIds"),
         "skillConfig": data.get("skillConfig"),
         "members": data.get("members") or [],
@@ -1622,9 +1842,19 @@ async def api_create_chat(req: Request) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="managerId must be an AI contact")
     if chat.get("enabledSkillIds") is not None and not isinstance(chat.get("enabledSkillIds"), list):
         raise HTTPException(status_code=400, detail="enabledSkillIds must be a list")
+    if chat.get("teamBlueprint") is not None and not isinstance(chat.get("teamBlueprint"), dict):
+        raise HTTPException(status_code=400, detail="teamBlueprint must be an object")
     if chat.get("skillConfig") is not None and not isinstance(chat.get("skillConfig"), dict):
         raise HTTPException(status_code=400, detail="skillConfig must be an object")
     return crud.create_chat(_CONN, chat)
+
+
+@app.delete("/api/chats/{chat_id}")
+def api_delete_chat(chat_id: str) -> dict[str, Any]:
+    ok = crud.delete_chat(_CONN, chat_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return {"ok": True, "id": chat_id}
 
 
 @app.put("/api/chats/{chat_id}")
@@ -1643,6 +1873,8 @@ async def api_update_chat(chat_id: str, req: Request) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="managerId must be an AI contact")
     if "enabledSkillIds" in patch and patch["enabledSkillIds"] is not None and not isinstance(patch["enabledSkillIds"], list):
         raise HTTPException(status_code=400, detail="enabledSkillIds must be a list")
+    if "teamBlueprint" in patch and patch["teamBlueprint"] is not None and not isinstance(patch["teamBlueprint"], dict):
+        raise HTTPException(status_code=400, detail="teamBlueprint must be an object")
     if "skillConfig" in patch and patch["skillConfig"] is not None and not isinstance(patch["skillConfig"], dict):
         raise HTTPException(status_code=400, detail="skillConfig must be an object")
     updated = crud.update_chat(_CONN, chat_id, patch)
@@ -1832,6 +2064,11 @@ def api_workflows() -> list[dict[str, Any]]:
     return list_workflows()
 
 
+@app.get("/api/executors")
+def api_executors() -> list[dict[str, Any]]:
+    return list_executors()
+
+
 @app.get("/api/chats/{chat_id}/skill-runs")
 def api_chat_skill_runs(chat_id: str) -> list[dict[str, Any]]:
     chat = crud.get_chat(_CONN, chat_id)
@@ -1895,6 +2132,164 @@ def api_skill_run_tasks(run_id: str) -> dict[str, Any]:
         candidates = []
     created = crud.create_tasks(_CONN, record["chatId"], run_id, candidates)
     return {"ok": True, "tasks": created, "count": len(created)}
+
+
+@app.get("/api/chats/{chat_id}/template-candidates")
+def api_chat_template_candidates(chat_id: str) -> list[dict[str, Any]]:
+    chat = crud.get_chat(_CONN, chat_id)
+    if not chat:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return crud.list_template_candidates(_CONN, chat_id)
+
+
+@app.post("/api/skill-runs/{run_id}/template-candidate")
+def api_skill_run_template_candidate(run_id: str, payload: TemplateCandidateRequest | None = None) -> dict[str, Any]:
+    record = crud.get_skill_run(_CONN, run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Skill run not found")
+    chat = crud.get_chat(_CONN, record["chatId"])
+    if not chat:
+        raise HTTPException(status_code=404, detail="Chat not found")
+
+    artifact = record.get("artifact") or {}
+    control_signals = artifact.get("controlSignals") or {}
+    blocked_roles = control_signals.get("blockedRoles") or []
+    if blocked_roles or control_signals.get("status") == "阻塞降级":
+        reuse_label = "仅供参考"
+    elif control_signals.get("reactPlan") or control_signals.get("stopDecision"):
+        reuse_label = "适合复用"
+    else:
+        reuse_label = "可部分复用"
+
+    candidate = {
+        "id": f"template-candidate-{uuid.uuid4().hex[:10]}",
+        "runId": run_id,
+        "chatId": payload.chat_id if payload else record["chatId"],
+        "chatName": payload.chat_name if payload else chat["name"],
+        "skillId": payload.skill_id if payload else record["skillId"],
+        "skillTitle": payload.skill_title if payload else record["skillTitle"],
+        "reuseLabel": payload.reuse_label if payload else reuse_label,
+        "summary": payload.summary if payload and payload.summary else artifact.get("summary") or record.get("finalMessageText") or "",
+        "teamBlueprintId": chat.get("teamBlueprintId"),
+        "teamBlueprint": chat.get("teamBlueprint"),
+        "skillConfig": {record["skillId"]: (chat.get("skillConfig") or {}).get(record["skillId"], {})},
+        "createdAt": datetime.now().isoformat(),
+    }
+    return crud.create_template_candidate(_CONN, candidate)
+
+
+@app.delete("/api/template-candidates/{candidate_id}")
+def api_delete_template_candidate(candidate_id: str) -> dict[str, Any]:
+    deleted = crud.delete_template_candidate(_CONN, candidate_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Template candidate not found")
+    return {"ok": True, "id": candidate_id}
+
+
+@app.get("/api/workspace-templates")
+def api_workspace_templates() -> list[dict[str, Any]]:
+    return crud.list_workspace_templates(_CONN)
+
+
+@app.post("/api/template-candidates/{candidate_id}/workspace-template")
+def api_create_workspace_template(candidate_id: str) -> dict[str, Any]:
+    candidate = crud.get_template_candidate(_CONN, candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Template candidate not found")
+
+    title = f"{candidate['chatName']} · {candidate['skillTitle']} 模板"
+    template = {
+        "id": f"workspace-template-{uuid.uuid4().hex[:10]}",
+        "sourceCandidateId": candidate["id"],
+        "sourceRunId": candidate["runId"],
+        "title": title,
+        "summary": candidate.get("summary") or "",
+        "skillId": candidate["skillId"],
+        "skillTitle": candidate["skillTitle"],
+        "teamBlueprintId": candidate.get("teamBlueprintId"),
+        "teamBlueprint": candidate.get("teamBlueprint"),
+        "skillConfig": candidate.get("skillConfig"),
+        "createdAt": datetime.now().isoformat(),
+    }
+    return crud.create_workspace_template(_CONN, template)
+
+
+@app.delete("/api/workspace-templates/{template_id}")
+def api_delete_workspace_template(template_id: str) -> dict[str, Any]:
+    deleted = crud.delete_workspace_template(_CONN, template_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Workspace template not found")
+    return {"ok": True, "id": template_id}
+
+
+@app.get("/api/team-blueprint-candidates")
+def api_team_blueprint_candidates() -> list[dict[str, Any]]:
+    return crud.list_team_blueprint_candidates(_CONN)
+
+
+@app.post("/api/workspace-templates/{template_id}/team-blueprint-candidate")
+def api_create_team_blueprint_candidate(template_id: str) -> dict[str, Any]:
+    templates = crud.list_workspace_templates(_CONN)
+    template = next((item for item in templates if item["id"] == template_id), None)
+    if not template:
+        raise HTTPException(status_code=404, detail="Workspace template not found")
+
+    candidate = {
+        "id": f"team-blueprint-candidate-{uuid.uuid4().hex[:10]}",
+        "sourceTemplateId": template["id"],
+        "title": f"{template['title']} · 团队蓝图候选",
+        "summary": template.get("summary") or "",
+        "skillId": template["skillId"],
+        "skillTitle": template["skillTitle"],
+        "teamBlueprintId": template.get("teamBlueprintId"),
+        "teamBlueprint": template.get("teamBlueprint"),
+        "createdAt": datetime.now().isoformat(),
+    }
+    return crud.create_team_blueprint_candidate(_CONN, candidate)
+
+
+@app.delete("/api/team-blueprint-candidates/{candidate_id}")
+def api_delete_team_blueprint_candidate(candidate_id: str) -> dict[str, Any]:
+    deleted = crud.delete_team_blueprint_candidate(_CONN, candidate_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Team blueprint candidate not found")
+    return {"ok": True, "id": candidate_id}
+
+
+@app.get("/api/team-blueprints")
+def api_team_blueprints() -> list[dict[str, Any]]:
+    return crud.list_team_blueprints(_CONN)
+
+
+@app.post("/api/team-blueprint-candidates/{candidate_id}/team-blueprint")
+def api_create_team_blueprint(candidate_id: str) -> dict[str, Any]:
+    candidates = crud.list_team_blueprint_candidates(_CONN)
+    candidate = next((item for item in candidates if item["id"] == candidate_id), None)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Team blueprint candidate not found")
+
+    team_blueprint = candidate.get("teamBlueprint") or {}
+    title = str(candidate.get("title") or "").replace(" · 团队蓝图候选", "").strip() or "团队蓝图"
+    blueprint = {
+        "id": f"team-blueprint-{uuid.uuid4().hex[:10]}",
+        "sourceCandidateId": candidate["id"],
+        "title": title,
+        "description": candidate.get("summary") or team_blueprint.get("description") or "",
+        "skillId": candidate["skillId"],
+        "skillTitle": candidate["skillTitle"],
+        "managerRoleId": team_blueprint.get("managerRoleId"),
+        "roles": team_blueprint.get("roles") or [],
+        "createdAt": datetime.now().isoformat(),
+    }
+    return crud.create_team_blueprint(_CONN, blueprint)
+
+
+@app.delete("/api/team-blueprints/{blueprint_id}")
+def api_delete_team_blueprint(blueprint_id: str) -> dict[str, Any]:
+    deleted = crud.delete_team_blueprint(_CONN, blueprint_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Team blueprint not found")
+    return {"ok": True, "id": blueprint_id}
 
 
 @app.put("/api/skills/{skill_id}")

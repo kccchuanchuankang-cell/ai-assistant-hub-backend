@@ -120,6 +120,8 @@ def _row_to_chat(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "name": row["name"],
         "type": row["type"],
         "managerId": row["manager_id"] if "manager_id" in row.keys() else None,
+        "teamBlueprintId": row["team_blueprint_id"] if "team_blueprint_id" in row.keys() else None,
+        "teamBlueprint": json.loads(row["team_blueprint_json"]) if "team_blueprint_json" in row.keys() and row["team_blueprint_json"] else None,
         "enabledSkillIds": json.loads(row["enabled_skills_json"]) if row["enabled_skills_json"] else None,
         "skillConfig": json.loads(row["skill_config_json"]) if "skill_config_json" in row.keys() and row["skill_config_json"] else None,
         "members": _chat_members(conn, row["id"]),
@@ -141,14 +143,16 @@ def list_chats(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 def create_chat(conn: sqlite3.Connection, chat: dict[str, Any]) -> dict[str, Any]:
     conn.execute(
         """
-        INSERT INTO chats(id,name,type,manager_id,last_message,last_timestamp,avatar,notice,my_alias,profile,description,skill_config_json)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        INSERT INTO chats(id,name,type,manager_id,team_blueprint_id,team_blueprint_json,last_message,last_timestamp,avatar,notice,my_alias,profile,description,skill_config_json)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             chat["id"],
             chat["name"],
             chat["type"],
             chat.get("managerId"),
+            chat.get("teamBlueprintId"),
+            _json_dumps_or_none(chat.get("teamBlueprint")),
             chat.get("lastMessage"),
             chat.get("lastTimestamp"),
             chat.get("avatar"),
@@ -178,6 +182,8 @@ def update_chat(conn: sqlite3.Connection, chat_id: str, patch: dict[str, Any]) -
         "name": "name",
         "type": "type",
         "managerId": "manager_id",
+        "teamBlueprintId": "team_blueprint_id",
+        "teamBlueprint": "team_blueprint_json",
         "enabledSkillIds": "enabled_skills_json",
         "skillConfig": "skill_config_json",
         "lastMessage": "last_message",
@@ -193,7 +199,7 @@ def update_chat(conn: sqlite3.Connection, chat_id: str, patch: dict[str, Any]) -
     for k, col in allowed.items():
         if k in patch:
             sets.append(f"{col}=?")
-            vals.append(_json_dumps_or_none(patch[k]) if k in ("enabledSkillIds", "skillConfig") else patch[k])
+            vals.append(_json_dumps_or_none(patch[k]) if k in ("enabledSkillIds", "skillConfig", "teamBlueprint") else patch[k])
     if sets:
         vals.append(chat_id)
         conn.execute(f"UPDATE chats SET {', '.join(sets)} WHERE id=?", tuple(vals))
@@ -441,6 +447,16 @@ def update_message_text_status(conn: sqlite3.Connection, message_id: str, *, tex
     return True
 
 
+def delete_chat(conn: sqlite3.Connection, chat_id: str) -> bool:
+    cur = conn.execute("SELECT id FROM chats WHERE id=?", (chat_id,))
+    row = cur.fetchone()
+    if not row:
+        return False
+    conn.execute("DELETE FROM chats WHERE id=?", (chat_id,))
+    conn.commit()
+    return True
+
+
 def clear_messages(conn: sqlite3.Connection, chat_id: str) -> dict[str, Any]:
     conn.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
     conn.execute(
@@ -650,6 +666,234 @@ def create_skill_run(conn: sqlite3.Connection, record: dict[str, Any]) -> dict[s
     )
     conn.commit()
     return record
+
+
+def _row_to_template_candidate(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "runId": row["run_id"],
+        "chatId": row["chat_id"],
+        "chatName": row["chat_name"],
+        "skillId": row["skill_id"],
+        "skillTitle": row["skill_title"],
+        "reuseLabel": row["reuse_label"],
+        "summary": row["summary"] or "",
+        "teamBlueprintId": row["team_blueprint_id"] if "team_blueprint_id" in row.keys() else None,
+        "teamBlueprint": json.loads(row["team_blueprint_json"]) if "team_blueprint_json" in row.keys() and row["team_blueprint_json"] else None,
+        "skillConfig": json.loads(row["skill_config_json"]) if "skill_config_json" in row.keys() and row["skill_config_json"] else None,
+        "createdAt": row["created_at"],
+    }
+
+
+def _row_to_workspace_template(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "sourceCandidateId": row["source_candidate_id"],
+        "sourceRunId": row["source_run_id"],
+        "title": row["title"],
+        "summary": row["summary"] or "",
+        "skillId": row["skill_id"],
+        "skillTitle": row["skill_title"],
+        "teamBlueprintId": row["team_blueprint_id"] if "team_blueprint_id" in row.keys() else None,
+        "teamBlueprint": json.loads(row["team_blueprint_json"]) if "team_blueprint_json" in row.keys() and row["team_blueprint_json"] else None,
+        "skillConfig": json.loads(row["skill_config_json"]) if "skill_config_json" in row.keys() and row["skill_config_json"] else None,
+        "createdAt": row["created_at"],
+    }
+
+
+def _row_to_team_blueprint_candidate(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "sourceTemplateId": row["source_template_id"],
+        "title": row["title"],
+        "summary": row["summary"] or "",
+        "skillId": row["skill_id"],
+        "skillTitle": row["skill_title"],
+        "teamBlueprintId": row["team_blueprint_id"] if "team_blueprint_id" in row.keys() else None,
+        "teamBlueprint": json.loads(row["team_blueprint_json"]) if "team_blueprint_json" in row.keys() and row["team_blueprint_json"] else None,
+        "createdAt": row["created_at"],
+    }
+
+
+def _row_to_team_blueprint(row: sqlite3.Row) -> dict[str, Any]:
+    roles = json.loads(row["roles_json"]) if row["roles_json"] else []
+    return {
+        "id": row["id"],
+        "sourceCandidateId": row["source_candidate_id"] if "source_candidate_id" in row.keys() else None,
+        "title": row["title"],
+        "description": row["description"] or "",
+        "skillId": row["skill_id"],
+        "skillTitle": row["skill_title"],
+        "managerRoleId": row["manager_role_id"],
+        "roles": roles,
+        "createdAt": row["created_at"],
+    }
+
+
+def list_template_candidates(conn: sqlite3.Connection, chat_id: str) -> list[dict[str, Any]]:
+    cur = conn.execute(
+        "SELECT * FROM template_candidates WHERE chat_id=? ORDER BY created_at DESC, id DESC",
+        (chat_id,),
+    )
+    return [_row_to_template_candidate(row) for row in cur.fetchall()]
+
+
+def get_template_candidate(conn: sqlite3.Connection, candidate_id: str) -> dict[str, Any] | None:
+    cur = conn.execute("SELECT * FROM template_candidates WHERE id=?", (candidate_id,))
+    row = cur.fetchone()
+    if not row:
+        return None
+    return _row_to_template_candidate(row)
+
+
+def create_template_candidate(conn: sqlite3.Connection, candidate: dict[str, Any]) -> dict[str, Any]:
+    existing = conn.execute(
+        "SELECT id FROM template_candidates WHERE run_id=?",
+        (candidate["runId"],),
+    ).fetchone()
+    candidate_id = existing["id"] if existing else candidate["id"]
+
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO template_candidates(
+          id,run_id,chat_id,chat_name,skill_id,skill_title,reuse_label,summary,team_blueprint_id,team_blueprint_json,skill_config_json,created_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            candidate_id,
+            candidate["runId"],
+            candidate["chatId"],
+            candidate["chatName"],
+            candidate["skillId"],
+            candidate["skillTitle"],
+            candidate["reuseLabel"],
+            candidate.get("summary") or "",
+            candidate.get("teamBlueprintId"),
+            _json_dumps_or_none(candidate.get("teamBlueprint")),
+            _json_dumps_or_none(candidate.get("skillConfig")),
+            candidate["createdAt"],
+        ),
+    )
+    conn.commit()
+    cur = conn.execute("SELECT * FROM template_candidates WHERE id=?", (candidate_id,))
+    row = cur.fetchone()
+    return _row_to_template_candidate(row)
+
+
+def delete_template_candidate(conn: sqlite3.Connection, candidate_id: str) -> bool:
+    cur = conn.execute("DELETE FROM template_candidates WHERE id=?", (candidate_id,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def list_workspace_templates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    cur = conn.execute("SELECT * FROM workspace_templates ORDER BY created_at DESC, id DESC")
+    return [_row_to_workspace_template(row) for row in cur.fetchall()]
+
+
+def create_workspace_template(conn: sqlite3.Connection, template: dict[str, Any]) -> dict[str, Any]:
+    conn.execute(
+        """
+        INSERT INTO workspace_templates(
+          id,source_candidate_id,source_run_id,title,summary,skill_id,skill_title,team_blueprint_id,team_blueprint_json,skill_config_json,created_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            template["id"],
+            template.get("sourceCandidateId"),
+            template.get("sourceRunId"),
+            template["title"],
+            template.get("summary") or "",
+            template["skillId"],
+            template["skillTitle"],
+            template.get("teamBlueprintId"),
+            _json_dumps_or_none(template.get("teamBlueprint")),
+            _json_dumps_or_none(template.get("skillConfig")),
+            template["createdAt"],
+        ),
+    )
+    conn.commit()
+    cur = conn.execute("SELECT * FROM workspace_templates WHERE id=?", (template["id"],))
+    row = cur.fetchone()
+    return _row_to_workspace_template(row)
+
+
+def delete_workspace_template(conn: sqlite3.Connection, template_id: str) -> bool:
+    cur = conn.execute("DELETE FROM workspace_templates WHERE id=?", (template_id,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def list_team_blueprint_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    cur = conn.execute("SELECT * FROM team_blueprint_candidates ORDER BY created_at DESC, id DESC")
+    return [_row_to_team_blueprint_candidate(row) for row in cur.fetchall()]
+
+
+def create_team_blueprint_candidate(conn: sqlite3.Connection, candidate: dict[str, Any]) -> dict[str, Any]:
+    conn.execute(
+        """
+        INSERT INTO team_blueprint_candidates(
+          id,source_template_id,title,summary,skill_id,skill_title,team_blueprint_id,team_blueprint_json,created_at
+        ) VALUES(?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            candidate["id"],
+            candidate.get("sourceTemplateId"),
+            candidate["title"],
+            candidate.get("summary") or "",
+            candidate["skillId"],
+            candidate["skillTitle"],
+            candidate.get("teamBlueprintId"),
+            _json_dumps_or_none(candidate.get("teamBlueprint")),
+            candidate["createdAt"],
+        ),
+    )
+    conn.commit()
+    cur = conn.execute("SELECT * FROM team_blueprint_candidates WHERE id=?", (candidate["id"],))
+    row = cur.fetchone()
+    return _row_to_team_blueprint_candidate(row)
+
+
+def delete_team_blueprint_candidate(conn: sqlite3.Connection, candidate_id: str) -> bool:
+    cur = conn.execute("DELETE FROM team_blueprint_candidates WHERE id=?", (candidate_id,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def list_team_blueprints(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    cur = conn.execute("SELECT * FROM team_blueprints ORDER BY created_at DESC, id DESC")
+    return [_row_to_team_blueprint(row) for row in cur.fetchall()]
+
+
+def create_team_blueprint(conn: sqlite3.Connection, blueprint: dict[str, Any]) -> dict[str, Any]:
+    conn.execute(
+        """
+        INSERT INTO team_blueprints(
+          id,source_candidate_id,title,description,skill_id,skill_title,manager_role_id,roles_json,created_at
+        ) VALUES(?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            blueprint["id"],
+            blueprint.get("sourceCandidateId"),
+            blueprint["title"],
+            blueprint.get("description") or "",
+            blueprint["skillId"],
+            blueprint["skillTitle"],
+            blueprint.get("managerRoleId"),
+            _json_dumps_or_none(blueprint.get("roles") or []),
+            blueprint["createdAt"],
+        ),
+    )
+    conn.commit()
+    cur = conn.execute("SELECT * FROM team_blueprints WHERE id=?", (blueprint["id"],))
+    row = cur.fetchone()
+    return _row_to_team_blueprint(row)
+
+
+def delete_team_blueprint(conn: sqlite3.Connection, blueprint_id: str) -> bool:
+    cur = conn.execute("DELETE FROM team_blueprints WHERE id=?", (blueprint_id,))
+    conn.commit()
+    return cur.rowcount > 0
 
 
 def get_message(conn: sqlite3.Connection, message_id: str) -> dict[str, Any] | None:

@@ -41,6 +41,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
           name TEXT NOT NULL,
           type TEXT NOT NULL CHECK(type IN ('direct','group')),
           manager_id TEXT,
+          team_blueprint_id TEXT,
+          team_blueprint_json TEXT,
           enabled_skills_json TEXT,
           skill_config_json TEXT,
           last_message TEXT,
@@ -117,6 +119,65 @@ def init_schema(conn: sqlite3.Connection) -> None:
           FOREIGN KEY (skill_run_id) REFERENCES skill_runs(id) ON DELETE SET NULL
         );
 
+        CREATE TABLE IF NOT EXISTS template_candidates (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          chat_id TEXT NOT NULL,
+          chat_name TEXT NOT NULL,
+          skill_id TEXT NOT NULL,
+          skill_title TEXT NOT NULL,
+          reuse_label TEXT NOT NULL,
+          summary TEXT,
+          team_blueprint_id TEXT,
+          team_blueprint_json TEXT,
+          skill_config_json TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE(run_id),
+          FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE,
+          FOREIGN KEY (run_id) REFERENCES skill_runs(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS workspace_templates (
+          id TEXT PRIMARY KEY,
+          source_candidate_id TEXT,
+          source_run_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT,
+          skill_id TEXT NOT NULL,
+          skill_title TEXT NOT NULL,
+          team_blueprint_id TEXT,
+          team_blueprint_json TEXT,
+          skill_config_json TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (source_candidate_id) REFERENCES template_candidates(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_blueprint_candidates (
+          id TEXT PRIMARY KEY,
+          source_template_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT,
+          skill_id TEXT NOT NULL,
+          skill_title TEXT NOT NULL,
+          team_blueprint_id TEXT,
+          team_blueprint_json TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (source_template_id) REFERENCES workspace_templates(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_blueprints (
+          id TEXT PRIMARY KEY,
+          source_candidate_id TEXT,
+          title TEXT NOT NULL,
+          description TEXT,
+          skill_id TEXT NOT NULL,
+          skill_title TEXT NOT NULL,
+          manager_role_id TEXT,
+          roles_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (source_candidate_id) REFERENCES team_blueprint_candidates(id) ON DELETE SET NULL
+        );
+
         CREATE TABLE IF NOT EXISTS presets (
           id TEXT PRIMARY KEY,
           title TEXT NOT NULL,
@@ -147,8 +208,134 @@ def init_schema(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in cur.fetchall()}  # (cid, name, type, notnull, dflt_value, pk)
     if "manager_id" not in cols:
         conn.execute("ALTER TABLE chats ADD COLUMN manager_id TEXT")
+    if "team_blueprint_id" not in cols:
+        conn.execute("ALTER TABLE chats ADD COLUMN team_blueprint_id TEXT")
+    if "team_blueprint_json" not in cols:
+        conn.execute("ALTER TABLE chats ADD COLUMN team_blueprint_json TEXT")
     if "enabled_skills_json" not in cols:
         conn.execute("ALTER TABLE chats ADD COLUMN enabled_skills_json TEXT")
     if "skill_config_json" not in cols:
         conn.execute("ALTER TABLE chats ADD COLUMN skill_config_json TEXT")
+    cur = conn.execute("PRAGMA table_info(template_candidates)")
+    template_cols = {r[1] for r in cur.fetchall()}
+    if not template_cols:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS template_candidates (
+              id TEXT PRIMARY KEY,
+              run_id TEXT NOT NULL,
+              chat_id TEXT NOT NULL,
+              chat_name TEXT NOT NULL,
+              skill_id TEXT NOT NULL,
+              skill_title TEXT NOT NULL,
+              reuse_label TEXT NOT NULL,
+              summary TEXT,
+              team_blueprint_id TEXT,
+              team_blueprint_json TEXT,
+              skill_config_json TEXT,
+              created_at TEXT NOT NULL,
+              UNIQUE(run_id),
+              FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE,
+              FOREIGN KEY (run_id) REFERENCES skill_runs(id) ON DELETE CASCADE
+            )
+            """
+        )
+    candidate_columns = {row[1] for row in conn.execute("PRAGMA table_info(template_candidates)").fetchall()}
+    if "team_blueprint_id" not in candidate_columns:
+        conn.execute("ALTER TABLE template_candidates ADD COLUMN team_blueprint_id TEXT")
+    if "team_blueprint_json" not in candidate_columns:
+        conn.execute("ALTER TABLE template_candidates ADD COLUMN team_blueprint_json TEXT")
+    if "skill_config_json" not in candidate_columns:
+        conn.execute("ALTER TABLE template_candidates ADD COLUMN skill_config_json TEXT")
+    workspace_template_columns = {row[1] for row in conn.execute("PRAGMA table_info(workspace_templates)").fetchall()}
+    if not workspace_template_columns:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS workspace_templates (
+              id TEXT PRIMARY KEY,
+              source_candidate_id TEXT,
+              source_run_id TEXT,
+              title TEXT NOT NULL,
+              summary TEXT,
+              skill_id TEXT NOT NULL,
+              skill_title TEXT NOT NULL,
+              team_blueprint_id TEXT,
+              team_blueprint_json TEXT,
+              skill_config_json TEXT,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY (source_candidate_id) REFERENCES template_candidates(id) ON DELETE SET NULL
+            )
+            """
+        )
+    workspace_template_columns = {row[1] for row in conn.execute("PRAGMA table_info(workspace_templates)").fetchall()}
+    if "source_candidate_id" not in workspace_template_columns:
+        conn.execute("ALTER TABLE workspace_templates ADD COLUMN source_candidate_id TEXT")
+    if "source_run_id" not in workspace_template_columns:
+        conn.execute("ALTER TABLE workspace_templates ADD COLUMN source_run_id TEXT")
+    if "summary" not in workspace_template_columns:
+        conn.execute("ALTER TABLE workspace_templates ADD COLUMN summary TEXT")
+    if "team_blueprint_id" not in workspace_template_columns:
+        conn.execute("ALTER TABLE workspace_templates ADD COLUMN team_blueprint_id TEXT")
+    if "team_blueprint_json" not in workspace_template_columns:
+        conn.execute("ALTER TABLE workspace_templates ADD COLUMN team_blueprint_json TEXT")
+    if "skill_config_json" not in workspace_template_columns:
+        conn.execute("ALTER TABLE workspace_templates ADD COLUMN skill_config_json TEXT")
+    team_blueprint_candidate_columns = {row[1] for row in conn.execute("PRAGMA table_info(team_blueprint_candidates)").fetchall()}
+    if not team_blueprint_candidate_columns:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS team_blueprint_candidates (
+              id TEXT PRIMARY KEY,
+              source_template_id TEXT,
+              title TEXT NOT NULL,
+              summary TEXT,
+              skill_id TEXT NOT NULL,
+              skill_title TEXT NOT NULL,
+              team_blueprint_id TEXT,
+              team_blueprint_json TEXT,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY (source_template_id) REFERENCES workspace_templates(id) ON DELETE SET NULL
+            )
+            """
+        )
+    team_blueprint_candidate_columns = {row[1] for row in conn.execute("PRAGMA table_info(team_blueprint_candidates)").fetchall()}
+    if "source_template_id" not in team_blueprint_candidate_columns:
+        conn.execute("ALTER TABLE team_blueprint_candidates ADD COLUMN source_template_id TEXT")
+    if "summary" not in team_blueprint_candidate_columns:
+        conn.execute("ALTER TABLE team_blueprint_candidates ADD COLUMN summary TEXT")
+    if "team_blueprint_id" not in team_blueprint_candidate_columns:
+        conn.execute("ALTER TABLE team_blueprint_candidates ADD COLUMN team_blueprint_id TEXT")
+    if "team_blueprint_json" not in team_blueprint_candidate_columns:
+        conn.execute("ALTER TABLE team_blueprint_candidates ADD COLUMN team_blueprint_json TEXT")
+    team_blueprint_columns = {row[1] for row in conn.execute("PRAGMA table_info(team_blueprints)").fetchall()}
+    if not team_blueprint_columns:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS team_blueprints (
+              id TEXT PRIMARY KEY,
+              source_candidate_id TEXT,
+              title TEXT NOT NULL,
+              description TEXT,
+              skill_id TEXT NOT NULL,
+              skill_title TEXT NOT NULL,
+              manager_role_id TEXT,
+              roles_json TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY (source_candidate_id) REFERENCES team_blueprint_candidates(id) ON DELETE SET NULL
+            )
+            """
+        )
+    team_blueprint_columns = {row[1] for row in conn.execute("PRAGMA table_info(team_blueprints)").fetchall()}
+    if "source_candidate_id" not in team_blueprint_columns:
+        conn.execute("ALTER TABLE team_blueprints ADD COLUMN source_candidate_id TEXT")
+    if "description" not in team_blueprint_columns:
+        conn.execute("ALTER TABLE team_blueprints ADD COLUMN description TEXT")
+    if "skill_id" not in team_blueprint_columns:
+        conn.execute("ALTER TABLE team_blueprints ADD COLUMN skill_id TEXT")
+    if "skill_title" not in team_blueprint_columns:
+        conn.execute("ALTER TABLE team_blueprints ADD COLUMN skill_title TEXT")
+    if "manager_role_id" not in team_blueprint_columns:
+        conn.execute("ALTER TABLE team_blueprints ADD COLUMN manager_role_id TEXT")
+    if "roles_json" not in team_blueprint_columns:
+        conn.execute("ALTER TABLE team_blueprints ADD COLUMN roles_json TEXT")
     conn.commit()
